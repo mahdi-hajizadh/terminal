@@ -1252,20 +1252,10 @@ const TermEmojiEntry *font_get_emoji(TermFont *font,
     SDL_Color white = { 255, 255, 255, 255 };
     SDL_Surface *surf = TTF_RenderText_Blended(font->emoji_face, e->utf8, len, white);
     if (surf && surf->w > 0 && surf->h > 0) {
-        SDL_Surface *rgba = surf;
-        if (surf->format != SDL_PIXELFORMAT_RGBA32) {
-            rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
-        }
-        if (rgba) {
-            apply_alpha_gamma(rgba);
-        }
-        SDL_Texture *tex = rgba ? SDL_CreateTextureFromSurface(font->renderer, rgba) : NULL;
-        if (rgba && rgba != surf) {
-            SDL_DestroySurface(rgba);
-        }
+        SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
         if (tex) {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
+            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
             e->texture = tex;
             e->tex_w = surf->w;
             e->tex_h = surf->h;
