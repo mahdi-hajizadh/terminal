@@ -1486,7 +1486,7 @@ bool config_write_example(const char *path)
         "# Tab bar visibility: auto (when >1 tab), always, or never\n"
         "tab_bar_style = auto\n"
         "\n"
-        "# Unified macOS-style dark headerbar + tabs + traffic lights (false = OS native titlebar)\n"
+        "# Unified Linux/GNOME-style dark headerbar + tabs (false = OS native titlebar)\n"
         "integrated_titlebar = true\n"
         "\n"
         "# Smooth 120Hz cursor glide and sub-pixel momentum scrollback\n"

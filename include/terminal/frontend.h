@@ -45,7 +45,7 @@ extern "C" {
 #define TERM_SEARCH_MAX_QUERY       255
 #define TERM_CTX_MENU_COUNT         11
 
-/* Traffic-light button indices in integrated macOS-style headerbar */
+/* Window control button indices in integrated Linux/GNOME-style headerbar */
 #define TERM_TL_NONE                (-1)
 #define TERM_TL_CLOSE               0
 #define TERM_TL_MINIMIZE            1

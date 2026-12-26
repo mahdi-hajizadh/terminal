@@ -654,46 +654,52 @@ void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
     if (cfg && cfg->integrated_titlebar) {
         out->integrated = true;
 
-        int cy = tab_bar_h / 2;
-        int first_cx = (int)lroundf(20.0f * display_scale);
-        int step = (int)lroundf(20.0f * display_scale);
-        int hit_sz = (int)lroundf(16.0f * display_scale);
-        if (hit_sz < 14) hit_sz = 14;
-        if (hit_sz > tab_bar_h - 4) hit_sz = tab_bar_h - 4;
-        for (int i = 0; i < 3; i++) {
-            int cx = first_cx + i * step;
-            out->tl_rects[i] = (SDL_Rect){ cx - hit_sz / 2, cy - hit_sz / 2, hit_sz, hit_sz };
-        }
-        int gpad = (int)lroundf(4.0f * display_scale);
-        int gx = out->tl_rects[0].x - gpad;
-        int gy = out->tl_rects[0].y - gpad;
+        /* Authentic Linux/GNOME layout:
+         *   Left:  tabs (or '+' new-tab button when single tab)
+         *   Right: monochrome Linux window controls: Minimize, Maximize, Close */
+        int btn_sz = (int)lroundf(26.0f * display_scale);
+        int max_btn = tab_bar_h - (int)lroundf(8.0f * display_scale);
+        if (btn_sz > max_btn) btn_sz = max_btn;
+        if (btn_sz < 18) btn_sz = 18;
+        int btn_gap = (int)lroundf(6.0f * display_scale);
+        if (btn_gap < 4) btn_gap = 4;
+        int right_pad = (int)lroundf(10.0f * display_scale);
+        int btn_y = (tab_bar_h - btn_sz) / 2;
+
+        int close_x = px_w - right_pad - btn_sz;
+        int max_x = close_x - btn_gap - btn_sz;
+        int min_x = max_x - btn_gap - btn_sz;
+
+        out->tl_rects[TERM_TL_MINIMIZE] = (SDL_Rect){ min_x, btn_y, btn_sz, btn_sz };
+        out->tl_rects[TERM_TL_MAXIMIZE] = (SDL_Rect){ max_x, btn_y, btn_sz, btn_sz };
+        out->tl_rects[TERM_TL_CLOSE]    = (SDL_Rect){ close_x, btn_y, btn_sz, btn_sz };
+
+        int gpad = (int)lroundf(3.0f * display_scale);
+        int gx = min_x - gpad;
+        int gy = btn_y - gpad;
         if (gx < 0) gx = 0;
         if (gy < 0) gy = 0;
-        int gx1 = out->tl_rects[2].x + out->tl_rects[2].w + gpad;
-        int gy1 = out->tl_rects[2].y + out->tl_rects[2].h + gpad;
+        int gx1 = close_x + btn_sz + gpad;
+        int gy1 = btn_y + btn_sz + gpad;
+        if (gx1 > px_w) gx1 = px_w;
         if (gy1 > tab_bar_h) gy1 = tab_bar_h;
         out->tl_group_rect = (SDL_Rect){ gx, gy, gx1 - gx, gy1 - gy };
 
-        if (cfg->tab_bar_style != TERM_TAB_BAR_NEVER) {
-            int plus_sz = (int)lroundf(26.0f * display_scale);
-            int max_plus = tab_bar_h - (int)lroundf(8.0f * display_scale);
-            if (plus_sz > max_plus) plus_sz = max_plus;
-            if (plus_sz < 18) plus_sz = 18;
-            int right_pad = (int)lroundf(10.0f * display_scale);
-            int px = px_w - right_pad - plus_sz;
-            if (px > gx1 + 8) {
-                out->plus_rect = (SDL_Rect){ px, (tab_bar_h - plus_sz) / 2, plus_sz, plus_sz };
-            }
-        }
+        int left_pad = (int)lroundf(10.0f * display_scale);
+        int right_bound = gx - (int)lroundf(12.0f * display_scale);
 
-        int left_bound = gx1 + (int)lroundf(14.0f * display_scale);
-        int right_bound = (out->plus_rect.w > 0 ? out->plus_rect.x : px_w) -
-                          (int)lroundf(10.0f * display_scale);
+        int plus_sz = btn_sz;
+        bool want_plus = (cfg->tab_bar_style != TERM_TAB_BAR_NEVER);
 
-        if (workspace_show_tab_pills(ws, cfg) && right_bound > left_bound + 24) {
-            int area_w = right_bound - left_bound;
+        if (workspace_show_tab_pills(ws, cfg) && right_bound > left_pad + 32) {
             int gap = (int)lroundf(6.0f * display_scale);
             if (gap < 4) gap = 4;
+            int plus_reserve = want_plus ? (plus_sz + gap) : 0;
+            int area_w = right_bound - left_pad - plus_reserve;
+            if (area_w < 24) {
+                area_w = right_bound - left_pad;
+                want_plus = false;
+            }
             int total_gap = gap * (ws->tab_count - 1);
             if (area_w - total_gap < ws->tab_count * 24) {
                 gap = 2;
@@ -706,7 +712,7 @@ void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
             if (pill_w > max_pill_w) pill_w = max_pill_w;
             if (pill_w < 16) pill_w = 16;
 
-            int pill_pad_y = (int)lroundf(6.0f * display_scale);
+            int pill_pad_y = (int)lroundf(5.0f * display_scale);
             if (pill_pad_y < 4) pill_pad_y = 4;
             int pill_h = tab_bar_h - 2 * pill_pad_y;
             if (pill_h < 16) pill_h = tab_bar_h - 4;
@@ -719,14 +725,16 @@ void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
             int min_tab_for_close = (int)lroundf(54.0f * display_scale);
 
             out->tab_count = ws->tab_count;
+            int last_right = left_pad;
             for (int i = 0; i < ws->tab_count && i < TERM_MAX_TABS; i++) {
-                int tx = left_bound + i * (pill_w + gap);
+                int tx = left_pad + i * (pill_w + gap);
                 int tw = pill_w;
-                if (tx + tw > right_bound) {
-                    tw = right_bound - tx;
+                if (tx + tw > left_pad + area_w) {
+                    tw = (left_pad + area_w) - tx;
                 }
                 if (tw < 8) tw = 8;
                 out->tab_rects[i] = (SDL_Rect){ tx, pill_pad_y, tw, pill_h };
+                last_right = tx + tw;
                 if (tw >= min_tab_for_close) {
                     out->close_rects[i] = (SDL_Rect){
                         tx + tw - close_pad - close_sz,
@@ -738,10 +746,18 @@ void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
                     out->close_rects[i] = (SDL_Rect){ 0, 0, 0, 0 };
                 }
             }
+            if (want_plus && last_right + gap + plus_sz <= right_bound + 4) {
+                out->plus_rect = (SDL_Rect){ last_right + gap, btn_y, plus_sz, plus_sz };
+            }
         } else {
             out->tab_count = 0;
-            int tw = right_bound > left_bound ? (right_bound - left_bound) : 0;
-            out->title_rect = (SDL_Rect){ left_bound, 0, tw, tab_bar_h };
+            int title_left = left_pad;
+            if (want_plus && left_pad + plus_sz < right_bound - 16) {
+                out->plus_rect = (SDL_Rect){ left_pad, btn_y, plus_sz, plus_sz };
+                title_left = left_pad + plus_sz + (int)lroundf(10.0f * display_scale);
+            }
+            int tw = right_bound > title_left ? (right_bound - title_left) : 0;
+            out->title_rect = (SDL_Rect){ title_left, 0, tw, tab_bar_h };
         }
         return;
     }

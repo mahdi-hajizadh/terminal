@@ -1673,18 +1673,21 @@ static void draw_shaped_text_centered(SDL_Renderer *r,
     (void)SDL_SetRenderClipRect(r, NULL);
 }
 
-static void draw_traffic_light_symbol(SDL_Renderer *r,
-                                      int idx,
-                                      float cx,
-                                      float cy,
-                                      float radius,
-                                      SDL_Color col,
-                                      float scale)
+static void draw_linux_win_button_symbol(SDL_Renderer *r,
+                                         int idx,
+                                         bool maximized,
+                                         float cx,
+                                         float cy,
+                                         float scale,
+                                         SDL_Color col)
 {
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
-    float arm = radius * 0.52f;
+    float thick = roundf(1.3f * scale);
+    if (thick < 1.2f) thick = 1.2f;
+
     if (idx == TERM_TL_CLOSE) {
+        float arm = roundf(4.2f * scale);
         int passes = scale >= 1.4f ? 2 : 1;
         for (int d = 0; d < passes; d++) {
             float off = (float)d * 0.6f - (passes > 1 ? 0.3f : 0.0f);
@@ -1692,18 +1695,25 @@ static void draw_traffic_light_symbol(SDL_Renderer *r,
             (void)SDL_RenderLine(r, cx + arm + off, cy - arm, cx - arm + off, cy + arm);
         }
     } else if (idx == TERM_TL_MINIMIZE) {
-        float thick = roundf(1.3f * scale);
-        if (thick < 1.2f) thick = 1.2f;
-        SDL_FRect hbar = { cx - arm * 1.15f, cy - thick * 0.5f, arm * 2.3f, thick };
+        float w = roundf(9.0f * scale);
+        SDL_FRect hbar = { floorf(cx - w * 0.5f), floorf(cy + 2.0f * scale), w, thick };
         SDL_RenderFillRect(r, &hbar);
     } else if (idx == TERM_TL_MAXIMIZE) {
-        float thick = roundf(1.3f * scale);
-        if (thick < 1.2f) thick = 1.2f;
-        float a = arm * 1.1f;
-        SDL_FRect hbar = { cx - a, cy - thick * 0.5f, a * 2.0f, thick };
-        SDL_FRect vbar = { cx - thick * 0.5f, cy - a, thick, a * 2.0f };
-        SDL_RenderFillRect(r, &hbar);
-        SDL_RenderFillRect(r, &vbar);
+        if (maximized) {
+            /* Restore icon: overlapping clean squares */
+            float sz = roundf(7.0f * scale);
+            float off = roundf(2.0f * scale);
+            SDL_FRect back = { floorf(cx - sz * 0.5f + off * 0.5f),
+                               floorf(cy - sz * 0.5f - off * 0.5f), sz, sz };
+            SDL_FRect front = { floorf(cx - sz * 0.5f - off * 0.5f),
+                                floorf(cy - sz * 0.5f + off * 0.5f), sz, sz };
+            ui_draw_rounded_border(r, back, 1.5f * scale, thick, col);
+            ui_draw_rounded_border(r, front, 1.5f * scale, thick, col);
+        } else {
+            float sz = roundf(8.5f * scale);
+            SDL_FRect sq = { floorf(cx - sz * 0.5f), floorf(cy - sz * 0.5f), sz, sz };
+            ui_draw_rounded_border(r, sq, 1.5f * scale, thick, col);
+        }
     }
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
@@ -1738,40 +1748,39 @@ static void draw_tab_bar(SDL_Renderer *r,
     int hover_close = overlays ? overlays->hover_tab_close_idx : -1;
     int hover_tab = overlays ? overlays->hover_tab_idx : -1;
     bool hover_plus = overlays && overlays->hover_tab_plus;
-    bool hover_tl_group = overlays && overlays->hover_tl_group;
+    int hover_tl_idx = overlays ? overlays->hover_tl_idx : TERM_TL_NONE;
     bool dragging = overlays && overlays->tab_drag_active;
     int drag_idx = overlays ? overlays->dragging_tab_idx : -1;
 
     if (lay.integrated) {
         bool focused = !win || win->focused;
-        float tl_rad = 6.0f * scale;
-        static const SDL_Color kTlActive[3] = {
-            { 0xFF, 0x5F, 0x56, 0xFF },
-            { 0xFF, 0xBD, 0x2E, 0xFF },
-            { 0x27, 0xC9, 0x3F, 0xFF }
-        };
-        static const SDL_Color kTlSym[3] = {
-            { 0x4D, 0x09, 0x05, 0xD8 },
-            { 0x5A, 0x38, 0x00, 0xD8 },
-            { 0x08, 0x42, 0x12, 0xD8 }
-        };
-        SDL_Color tl_muted = dark
-                                 ? (SDL_Color){ 0x55, 0x58, 0x60, 0xFF }
-                                 : (SDL_Color){ 0xC8, 0xCA, 0xCE, 0xFF };
-        SDL_Color tl_ring = dark
-                                ? (SDL_Color){ 0x00, 0x00, 0x00, 0x38 }
-                                : (SDL_Color){ 0x00, 0x00, 0x00, 0x24 };
+        bool maximized = win && window_is_maximized(win);
 
+        /* Sleek native Linux/GNOME monochrome window controls on the right */
         for (int i = 0; i < 3; i++) {
             SDL_Rect tr = lay.tl_rects[i];
+            if (tr.w <= 0 || tr.h <= 0) continue;
             float cx = (float)tr.x + (float)tr.w * 0.5f;
             float cy = (float)tr.y + (float)tr.h * 0.5f;
-            SDL_Color fill = (focused || hover_tl_group) ? kTlActive[i] : tl_muted;
-            ui_draw_circle(r, cx, cy, tl_rad + 0.7f * scale, tl_ring);
-            ui_draw_circle(r, cx, cy, tl_rad, fill);
-            if (hover_tl_group) {
-                draw_traffic_light_symbol(r, i, cx, cy, tl_rad, kTlSym[i], scale);
+            float rad = (float)tr.w * 0.5f;
+            bool is_hov = (hover_tl_idx == i);
+
+            SDL_Color bg_fill;
+            SDL_Color sym_col;
+            if (is_hov && i == TERM_TL_CLOSE) {
+                bg_fill = (SDL_Color){ 0xD9, 0x44, 0x4B, 0xE6 };
+                sym_col = (SDL_Color){ 0xFF, 0xFF, 0xFF, 0xFF };
+            } else if (is_hov) {
+                bg_fill = dark ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x22 }
+                               : (SDL_Color){ 0x00, 0x00, 0x00, 0x16 };
+                sym_col = fg_col;
+            } else {
+                bg_fill = dark ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x0E }
+                               : (SDL_Color){ 0x00, 0x00, 0x00, 0x0A };
+                sym_col = focused ? dim_fg : dim_color(dim_fg, bar_bg);
             }
+            ui_draw_circle(r, cx, cy, rad, bg_fill);
+            draw_linux_win_button_symbol(r, i, maximized, cx, cy, scale, sym_col);
         }
 
         if (lay.tab_count > 0) {

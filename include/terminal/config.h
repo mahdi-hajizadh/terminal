@@ -121,7 +121,7 @@ typedef struct {
     bool color_emoji;             /* Default true (NotoColorEmoji full-color rendering) */
     bool smooth_cursor;           /* Default true (120Hz smooth cursor glide) */
     bool smooth_scroll;           /* Default true (sub-pixel momentum scrollback) */
-    bool integrated_titlebar;     /* Default true (unified macOS-style headerbar + traffic lights) */
+    bool integrated_titlebar;     /* Default true (unified Linux/GNOME-style dark headerbar) */
     int tab_bar_style;            /* Default TERM_TAB_BAR_AUTO (0=auto, 1=always, 2=never) */
     int window_width;             /* Default 920, clamped [320, 3840] */
     int window_height;            /* Default 580, clamped [200, 2160] */
