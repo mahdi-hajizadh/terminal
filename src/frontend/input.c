@@ -1,9 +1,12 @@
 #include "terminal/frontend.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 void input_ctx_init(TermInputCtx *ctx)
 {
@@ -16,10 +19,53 @@ void input_ctx_init(TermInputCtx *ctx)
 
 void input_ctx_destroy(TermInputCtx *ctx)
 {
-    if (!ctx) {
-        return;
-    }
+    if (!ctx) return;
     bidi_layout_free(&ctx->bidi_scratch);
+}
+
+/* --------------------------------------------------------------------------
+ * Safe OSC 8 hyperlink launcher (strict scheme allowlist, fork+execvp only)
+ * -------------------------------------------------------------------------- */
+
+static bool uri_is_safe(const char *uri)
+{
+    if (!uri || uri[0] == '\0') return false;
+    bool ok_scheme = (strncmp(uri, "http://", 7) == 0) ||
+                     (strncmp(uri, "https://", 8) == 0) ||
+                     (strncmp(uri, "file://", 7) == 0) ||
+                     (strncmp(uri, "mailto:", 7) == 0);
+    if (!ok_scheme) return false;
+    for (const unsigned char *p = (const unsigned char *)uri; *p; p++) {
+        if (*p < 0x20u || *p == 0x7Fu) return false;
+    }
+    return true;
+}
+
+static void open_uri_safe(const char *uri)
+{
+    if (!uri_is_safe(uri)) return;
+    pid_t pid = fork();
+    if (pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+    } else if (pid == 0) {
+        /* Detach child into its own session; double-fork prevents zombies. */
+        (void)setsid();
+        pid_t grand = fork();
+        if (grand == 0) {
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) close(null_fd);
+            }
+            char *const argv[] = { "xdg-open", (char *)uri, NULL };
+            execvp("xdg-open", argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -33,34 +79,23 @@ void paste_queue_init(TermPasteQueue *q)
 
 bool paste_queue_append(TermPasteQueue *q, const uint8_t *data, size_t len)
 {
-    if (!q || !data || len == 0) {
-        return true;
-    }
+    if (!q || !data || len == 0) return true;
     if (q->offset > 0) {
         size_t rem = q->len - q->offset;
-        if (rem > 0) {
-            memmove(q->data, q->data + q->offset, rem);
-        }
+        if (rem > 0) memmove(q->data, q->data + q->offset, rem);
         q->len = rem;
         q->offset = 0;
     }
-    if (len > SIZE_MAX - q->len) {
-        return false;
-    }
+    if (len > SIZE_MAX - q->len) return false;
     size_t needed = q->len + len;
     if (needed > q->cap) {
         size_t new_cap = q->cap ? q->cap : 4096u;
         while (new_cap < needed) {
-            if (new_cap > SIZE_MAX / 2u) {
-                new_cap = needed;
-                break;
-            }
+            if (new_cap > SIZE_MAX / 2u) { new_cap = needed; break; }
             new_cap *= 2u;
         }
         uint8_t *nb = realloc(q->data, new_cap);
-        if (!nb) {
-            return false;
-        }
+        if (!nb) return false;
         q->data = nb;
         q->cap = new_cap;
     }
@@ -71,9 +106,7 @@ bool paste_queue_append(TermPasteQueue *q, const uint8_t *data, size_t len)
 
 size_t paste_queue_flush(TermPasteQueue *q, TerminalIoThread *io)
 {
-    if (!q || !io || q->offset >= q->len) {
-        return 0;
-    }
+    if (!q || !io || q->offset >= q->len) return 0;
     size_t rem = q->len - q->offset;
     size_t accepted = io_thread_write_outbound(io, q->data + q->offset, rem, false);
     q->offset += accepted;
@@ -91,9 +124,7 @@ bool paste_queue_pending(const TermPasteQueue *q)
 
 void paste_queue_free(TermPasteQueue *q)
 {
-    if (!q) {
-        return;
-    }
+    if (!q) return;
     free(q->data);
     memset(q, 0, sizeof(*q));
 }
@@ -118,101 +149,56 @@ char *input_sanitize_paste(const char *src,
     const size_t open_len = bracketed ? (sizeof(kOpen) - 1u) : 0u;
     const size_t close_len = bracketed ? (sizeof(kClose) - 1u) : 0u;
 
-    if (out_multiline) {
-        *out_multiline = false;
-    }
-    if (out_len) {
-        *out_len = 0;
-    }
-    if (!src) {
-        src = "";
-        len = 0;
-    }
+    if (out_multiline) *out_multiline = false;
+    if (out_len) *out_len = 0;
+    if (!src) { src = ""; len = 0; }
 
-    size_t max_out = open_len + len + close_len + 1u;
-    char *dst = malloc(max_out);
-    if (!dst) {
-        return NULL;
-    }
+    char *dst = malloc(open_len + len + close_len + 1u);
+    if (!dst) return NULL;
 
     size_t w = 0;
-    if (open_len) {
-        memcpy(dst + w, kOpen, open_len);
-        w += open_len;
-    }
+    if (open_len) { memcpy(dst + w, kOpen, open_len); w += open_len; }
 
     bool multiline = false;
     size_t i = 0;
     while (i < len) {
         uint8_t b = (uint8_t)src[i];
-
         if (b == '\r') {
             multiline = true;
             dst[w++] = '\r';
-            if (i + 1 < len && (uint8_t)src[i + 1] == '\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
+            i += (i + 1 < len && (uint8_t)src[i + 1] == '\n') ? 2 : 1;
             continue;
         }
-        if (b == '\n') {
-            multiline = true;
-            dst[w++] = '\r';
-            i += 1;
-            continue;
-        }
-        if (b == '\t') {
-            dst[w++] = '\t';
-            i += 1;
-            continue;
-        }
-        if (b < 0x20u || b == 0x7Fu) {
-            i += 1;
-            continue;
-        }
-        if (b < 0x80u) {
-            dst[w++] = (char)b;
-            i += 1;
-            continue;
-        }
+        if (b == '\n') { multiline = true; dst[w++] = '\r'; i += 1; continue; }
+        if (b == '\t') { dst[w++] = '\t'; i += 1; continue; }
+        if (b < 0x20u || b == 0x7Fu) { i += 1; continue; }
+        if (b < 0x80u) { dst[w++] = (char)b; i += 1; continue; }
         if ((b & 0xE0u) == 0xC0u && i + 1 < len && is_utf8_cont((uint8_t)src[i + 1])) {
-            uint8_t b1 = (uint8_t)src[i + 1];
-            uint32_t cp = ((uint32_t)(b & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
-            if (cp >= 0xA0u) {
-                dst[w++] = (char)b;
-                dst[w++] = (char)b1;
-            }
+            uint32_t cp = ((uint32_t)(b & 0x1Fu) << 6) | (uint32_t)((uint8_t)src[i + 1] & 0x3Fu);
+            if (cp >= 0xA0u) { dst[w++] = src[i]; dst[w++] = src[i + 1]; }
             i += 2;
             continue;
         }
         if ((b & 0xF0u) == 0xE0u && i + 2 < len &&
-            is_utf8_cont((uint8_t)src[i + 1]) &&
-            is_utf8_cont((uint8_t)src[i + 2])) {
+            is_utf8_cont((uint8_t)src[i + 1]) && is_utf8_cont((uint8_t)src[i + 2])) {
             uint32_t cp = ((uint32_t)(b & 0x0Fu) << 12) |
                           ((uint32_t)((uint8_t)src[i + 1] & 0x3Fu) << 6) |
                           (uint32_t)((uint8_t)src[i + 2] & 0x3Fu);
             if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
-                dst[w++] = src[i];
-                dst[w++] = src[i + 1];
-                dst[w++] = src[i + 2];
+                dst[w++] = src[i]; dst[w++] = src[i + 1]; dst[w++] = src[i + 2];
             }
             i += 3;
             continue;
         }
         if ((b & 0xF8u) == 0xF0u && i + 3 < len &&
-            is_utf8_cont((uint8_t)src[i + 1]) &&
-            is_utf8_cont((uint8_t)src[i + 2]) &&
+            is_utf8_cont((uint8_t)src[i + 1]) && is_utf8_cont((uint8_t)src[i + 2]) &&
             is_utf8_cont((uint8_t)src[i + 3])) {
             uint32_t cp = ((uint32_t)(b & 0x07u) << 18) |
                           ((uint32_t)((uint8_t)src[i + 1] & 0x3Fu) << 12) |
                           ((uint32_t)((uint8_t)src[i + 2] & 0x3Fu) << 6) |
                           (uint32_t)((uint8_t)src[i + 3] & 0x3Fu);
             if (cp >= 0x10000u && cp <= 0x10FFFFu) {
-                dst[w++] = src[i];
-                dst[w++] = src[i + 1];
-                dst[w++] = src[i + 2];
-                dst[w++] = src[i + 3];
+                dst[w++] = src[i]; dst[w++] = src[i + 1]; dst[w++] = src[i + 2]; dst[w++] = src[i + 3];
             }
             i += 4;
             continue;
@@ -220,18 +206,10 @@ char *input_sanitize_paste(const char *src,
         i += 1;
     }
 
-    if (close_len) {
-        memcpy(dst + w, kClose, close_len);
-        w += close_len;
-    }
+    if (close_len) { memcpy(dst + w, kClose, close_len); w += close_len; }
     dst[w] = '\0';
-
-    if (out_len) {
-        *out_len = w;
-    }
-    if (out_multiline) {
-        *out_multiline = multiline;
-    }
+    if (out_len) *out_len = w;
+    if (out_multiline) *out_multiline = multiline;
     return dst;
 }
 
@@ -241,15 +219,11 @@ char *input_sanitize_paste(const char *src,
 
 static void send_bytes_to_pane(TermPane *pane, bool *needs_redraw, const uint8_t *data, size_t len, bool snap_sb)
 {
-    if (!pane || !pane->io || !data || len == 0) {
-        return;
-    }
+    if (!pane || !pane->io || !data || len == 0) return;
     if (snap_sb && pane->scrollback_offset != 0) {
         pane->scrollback_offset = 0;
         pane->dirty = true;
-        if (needs_redraw) {
-            *needs_redraw = true;
-        }
+        if (needs_redraw) *needs_redraw = true;
     }
     if (paste_queue_pending(&pane->paste)) {
         (void)paste_queue_append(&pane->paste, data, len);
@@ -264,21 +238,89 @@ static void send_bytes_to_pane(TermPane *pane, bool *needs_redraw, const uint8_t
 
 static void send_key_seq(TermInputCtx *ctx, const char *seq, bool alt_prefix)
 {
-    if (!ctx || !ctx->pane) {
-        return;
-    }
+    if (!ctx || !ctx->pane) return;
     size_t slen = strlen(seq);
     if (!alt_prefix) {
         send_bytes_to_pane(ctx->pane, ctx->needs_redraw, (const uint8_t *)seq, slen, true);
         return;
     }
     uint8_t buf[32];
-    if (slen + 1 > sizeof(buf)) {
-        return;
-    }
+    if (slen + 1 > sizeof(buf)) return;
     buf[0] = 0x1Bu;
     memcpy(buf + 1, seq, slen);
     send_bytes_to_pane(ctx->pane, ctx->needs_redraw, buf, slen + 1, true);
+}
+
+static bool send_kitty_csi_u(TermInputCtx *ctx, uint32_t codepoint, int mod_param)
+{
+    char buf[48];
+    int n = (mod_param > 1)
+                ? snprintf(buf, sizeof(buf), "\x1b[%u;%du", codepoint, mod_param)
+                : snprintf(buf, sizeof(buf), "\x1b[%uu", codepoint);
+    if (n <= 0) return false;
+    send_bytes_to_pane(ctx->pane, ctx->needs_redraw, (const uint8_t *)buf, (size_t)n, true);
+    return true;
+}
+
+static bool try_send_kitty_key(TermInputCtx *ctx,
+                               SDL_Keycode key,
+                               bool shift,
+                               bool lalt,
+                               bool ctrl,
+                               uint32_t kflags)
+{
+    if (kflags == 0) return false;
+    int m = 1 + (shift ? 1 : 0) + (lalt ? 2 : 0) + (ctrl ? 4 : 0);
+    bool report_all = (kflags & 8u) != 0;
+
+    /* Functional CSI u keys */
+    switch (key) {
+    case SDLK_ESCAPE:
+        return send_kitty_csi_u(ctx, 27u, m);
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+        if (m > 1 || report_all) return send_kitty_csi_u(ctx, 13u, m);
+        return false;
+    case SDLK_TAB:
+        if (m > 1 || report_all) return send_kitty_csi_u(ctx, 9u, m);
+        return false;
+    case SDLK_BACKSPACE:
+        if (m > 1 || report_all) return send_kitty_csi_u(ctx, 127u, m);
+        return false;
+    default:
+        break;
+    }
+
+    /* Arrows / Home / End / Tilde keys with modifiers */
+    if (m > 1) {
+        char buf[32];
+        int n = 0;
+        switch (key) {
+        case SDLK_UP:       n = snprintf(buf, sizeof(buf), "\x1b[1;%dA", m); break;
+        case SDLK_DOWN:     n = snprintf(buf, sizeof(buf), "\x1b[1;%dB", m); break;
+        case SDLK_RIGHT:    n = snprintf(buf, sizeof(buf), "\x1b[1;%dC", m); break;
+        case SDLK_LEFT:     n = snprintf(buf, sizeof(buf), "\x1b[1;%dD", m); break;
+        case SDLK_HOME:     n = snprintf(buf, sizeof(buf), "\x1b[1;%dH", m); break;
+        case SDLK_END:      n = snprintf(buf, sizeof(buf), "\x1b[1;%dF", m); break;
+        case SDLK_INSERT:   n = snprintf(buf, sizeof(buf), "\x1b[2;%d~", m); break;
+        case SDLK_DELETE:   n = snprintf(buf, sizeof(buf), "\x1b[3;%d~", m); break;
+        case SDLK_PAGEUP:   n = snprintf(buf, sizeof(buf), "\x1b[5;%d~", m); break;
+        case SDLK_PAGEDOWN: n = snprintf(buf, sizeof(buf), "\x1b[6;%d~", m); break;
+        default: break;
+        }
+        if (n > 0) {
+            send_bytes_to_pane(ctx->pane, ctx->needs_redraw, (const uint8_t *)buf, (size_t)n, true);
+            return true;
+        }
+    }
+
+    /* Printable ASCII under Ctrl / Alt or REPORT_ALL_KEYS */
+    if (key >= 0x20u && key <= 0x7Eu) {
+        if (ctrl || lalt || report_all) {
+            return send_kitty_csi_u(ctx, (uint32_t)key, m);
+        }
+    }
+    return false;
 }
 
 static int sdl_btn_to_term(Uint8 button)
@@ -300,55 +342,28 @@ static void send_mouse_report(TermPane *pane,
                               int col,
                               SDL_Keymod mod)
 {
-    if (!pane || !pane->term || !pane->io) {
-        return;
-    }
+    if (!pane || !pane->term || !pane->io) return;
     TermMouseMode mode = terminal_mouse_mode(pane->term);
-    if (mode == TERM_MOUSE_NONE) {
-        return;
-    }
+    if (mode == TERM_MOUSE_NONE) return;
     int pb = btn;
-    if (motion) {
-        pb |= 32;
-    }
-    if (mod & SDL_KMOD_CTRL) {
-        pb |= 16;
-    }
-    if (mod & (SDL_KMOD_LALT)) {
-        pb |= 8;
-    }
+    if (motion) pb |= 32;
+    if (mod & SDL_KMOD_CTRL) pb |= 16;
+    if (mod & SDL_KMOD_LALT) pb |= 8;
 
     int px = col + 1;
     int py = row + 1;
-    if (px < 1) {
-        px = 1;
-    }
-    if (py < 1) {
-        py = 1;
-    }
+    if (px < 1) px = 1;
+    if (py < 1) py = 1;
 
     if (terminal_mouse_sgr(pane->term)) {
         char seq[64];
-        int n = snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%d%c",
-                         pb, px, py, release ? 'm' : 'M');
-        if (n > 0) {
-            send_bytes_to_pane(pane, needs_redraw, (const uint8_t *)seq, (size_t)n, false);
-        }
+        int n = snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%d%c", pb, px, py, release ? 'm' : 'M');
+        if (n > 0) send_bytes_to_pane(pane, needs_redraw, (const uint8_t *)seq, (size_t)n, false);
     } else {
-        /* X10 / normal encoding: clamp coords to 223 (223 + 32 = 255) */
-        if (px > 223) {
-            px = 223;
-        }
-        if (py > 223) {
-            py = 223;
-        }
+        if (px > 223) px = 223;
+        if (py > 223) py = 223;
         int cb = release ? 3 : pb;
-        uint8_t seq[6] = {
-            0x1Bu, '[', 'M',
-            (uint8_t)(32 + cb),
-            (uint8_t)(32 + px),
-            (uint8_t)(32 + py)
-        };
+        uint8_t seq[6] = { 0x1Bu, '[', 'M', (uint8_t)(32 + cb), (uint8_t)(32 + px), (uint8_t)(32 + py) };
         send_bytes_to_pane(pane, needs_redraw, seq, sizeof(seq), false);
     }
 }
@@ -376,9 +391,7 @@ static bool confirm_multiline_paste(TermWindow *win, size_t byte_len)
     };
 
     int button_id = 0;
-    if (!SDL_ShowMessageBox(&data, &button_id)) {
-        return false;
-    }
+    if (!SDL_ShowMessageBox(&data, &button_id)) return false;
     return button_id == 1;
 }
 
@@ -389,10 +402,8 @@ static int pane_vis_to_log_col(TermInputCtx *ctx, TermPane *pane, int row, int v
     }
     const TerminalScreen *scr = terminal_screen(pane->term);
     const TerminalLine *line = terminal_get_line(pane->term, pane->scrollback_offset, row);
-    if (!scr || !line || !line->cells) {
-        return vis_col;
-    }
-    if (bidi_analyze_line(line->cells, scr->columns, true, &ctx->bidi_scratch) &&
+    if (!scr || !line || !line->cells) return vis_col;
+    if (bidi_analyze_line_ex(line->cells, scr->columns, true, ctx->cfg->ligatures, &ctx->bidi_scratch) &&
         ctx->bidi_scratch.has_bidi) {
         return bidi_visual_to_logical(&ctx->bidi_scratch, vis_col);
     }
@@ -420,9 +431,7 @@ static void pane_mouse_cell(const TermInputCtx *ctx,
 
 void input_copy_selection(TermInputCtx *ctx)
 {
-    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->sel.has_selection) {
-        return;
-    }
+    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->sel.has_selection) return;
     char *text = terminal_extract_text(ctx->pane->term,
                                        ctx->pane->sel.anchor_abs_row,
                                        ctx->pane->sel.anchor_col,
@@ -436,28 +445,18 @@ void input_copy_selection(TermInputCtx *ctx)
 
 void input_paste_clipboard(TermInputCtx *ctx)
 {
-    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->io) {
-        return;
-    }
+    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->io) return;
     char *clip = SDL_GetClipboardText();
-    if (!clip) {
-        return;
-    }
+    if (!clip) return;
     size_t clip_len = strlen(clip);
-    if (clip_len == 0) {
-        SDL_free(clip);
-        return;
-    }
+    if (clip_len == 0) { SDL_free(clip); return; }
 
     bool bracketed = terminal_bracketed_paste(ctx->pane->term);
     size_t clean_len = 0;
     bool multiline = false;
     char *clean = input_sanitize_paste(clip, clip_len, bracketed, &clean_len, &multiline);
     SDL_free(clip);
-    if (!clean || clean_len == 0) {
-        free(clean);
-        return;
-    }
+    if (!clean || clean_len == 0) { free(clean); return; }
 
     bool should_confirm = ctx->cfg ? ctx->cfg->confirm_multiline_paste : true;
     if (should_confirm && !bracketed && multiline) {
@@ -466,21 +465,16 @@ void input_paste_clipboard(TermInputCtx *ctx)
             return;
         }
     }
-
     send_bytes_to_pane(ctx->pane, ctx->needs_redraw, (const uint8_t *)clean, clean_len, true);
     free(clean);
 }
 
 void input_handle_focus(TermInputCtx *ctx, bool gained)
 {
-    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->io) {
-        return;
-    }
-    if (!terminal_focus_events(ctx->pane->term)) {
-        return;
-    }
-    const char *seq = gained ? "\x1b[I" : "\x1b[O";
-    send_bytes_to_pane(ctx->pane, ctx->needs_redraw, (const uint8_t *)seq, 3, false);
+    if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->io) return;
+    if (!terminal_focus_events(ctx->pane->term)) return;
+    send_bytes_to_pane(ctx->pane, ctx->needs_redraw,
+                       (const uint8_t *)(gained ? "\x1b[I" : "\x1b[O"), 3, false);
 }
 
 /* --------------------------------------------------------------------------
@@ -490,9 +484,7 @@ void input_handle_focus(TermInputCtx *ctx, bool gained)
 TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
 {
     TermAction none = { TERM_ACTION_NONE, 0 };
-    if (!ctx || !ev) {
-        return none;
-    }
+    if (!ctx || !ev) return none;
 
     SDL_Keycode key = ev->key;
     SDL_Keymod mod = ev->mod;
@@ -502,155 +494,101 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
     bool lalt = (mod & SDL_KMOD_LALT) != 0 && !ralt;
     bool gui = (mod & SDL_KMOD_GUI) != 0;
 
-    if (gui) {
-        return none;
-    }
+    if (gui) return none;
 
-    /* Ctrl+Shift shortcuts: clipboard, tabs, splits, close, config reload */
+    /* Ctrl+Shift shortcuts */
     if (ctrl && shift && !lalt && !ralt) {
         switch (key) {
-        case SDLK_C:
-            input_copy_selection(ctx);
-            return none;
-        case SDLK_V:
-            input_paste_clipboard(ctx);
-            return none;
-        case SDLK_T:
-            return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
-        case SDLK_D:
-            return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
-        case SDLK_E:
-            return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
-        case SDLK_W:
-            return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
-        case SDLK_R:
-            return (TermAction){ TERM_ACTION_RELOAD_CONFIG, 0 };
-        case SDLK_TAB:
-            return (TermAction){ TERM_ACTION_PREV_TAB, 0 };
+        case SDLK_C:      input_copy_selection(ctx); return none;
+        case SDLK_V:      input_paste_clipboard(ctx); return none;
+        case SDLK_T:      return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+        case SDLK_D:      return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
+        case SDLK_E:      return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
+        case SDLK_W:      return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+        case SDLK_R:      return (TermAction){ TERM_ACTION_RELOAD_CONFIG, 0 };
+        case SDLK_F:      return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
+        case SDLK_UP:     return (TermAction){ TERM_ACTION_PROMPT_PREV, 0 };
+        case SDLK_DOWN:   return (TermAction){ TERM_ACTION_PROMPT_NEXT, 0 };
+        case SDLK_TAB:    return (TermAction){ TERM_ACTION_PREV_TAB, 0 };
         case SDLK_PLUS:
-        case SDLK_EQUALS:
-            return (TermAction){ TERM_ACTION_ZOOM_IN, 0 };
-        default:
-            break;
+        case SDLK_EQUALS: return (TermAction){ TERM_ACTION_ZOOM_IN, 0 };
+        default: break;
         }
     }
 
-    /* Ctrl+Tab / Ctrl+Shift+Tab */
     if (ctrl && !lalt && !ralt && key == SDLK_TAB) {
         return (TermAction){ shift ? TERM_ACTION_PREV_TAB : TERM_ACTION_NEXT_TAB, 0 };
     }
 
-    /* Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 zoom */
     if (ctrl && !lalt && !ralt) {
-        if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) {
+        if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS)
             return (TermAction){ TERM_ACTION_ZOOM_IN, 0 };
-        }
-        if (key == SDLK_MINUS || key == SDLK_KP_MINUS) {
+        if (key == SDLK_MINUS || key == SDLK_KP_MINUS)
             return (TermAction){ TERM_ACTION_ZOOM_OUT, 0 };
-        }
-        if (key == SDLK_0 || key == SDLK_KP_0) {
+        if (key == SDLK_0 || key == SDLK_KP_0)
             return (TermAction){ TERM_ACTION_ZOOM_RESET, 0 };
-        }
     }
 
-    /* Alt+1..9 tab switching and Alt+Arrow pane focus */
     if (lalt && !ctrl && !shift && !ralt) {
-        if (key >= SDLK_1 && key <= SDLK_9) {
+        if (key >= SDLK_1 && key <= SDLK_9)
             return (TermAction){ TERM_ACTION_TAB_INDEX, (int)(key - SDLK_1) };
-        }
         switch (key) {
         case SDLK_LEFT:  return (TermAction){ TERM_ACTION_FOCUS_LEFT, 0 };
         case SDLK_RIGHT: return (TermAction){ TERM_ACTION_FOCUS_RIGHT, 0 };
         case SDLK_UP:    return (TermAction){ TERM_ACTION_FOCUS_UP, 0 };
         case SDLK_DOWN:  return (TermAction){ TERM_ACTION_FOCUS_DOWN, 0 };
-        default:
-            break;
+        default: break;
         }
     }
 
-    if (!ctx->pane || !ctx->pane->term) {
-        return none;
-    }
+    if (!ctx->pane || !ctx->pane->term) return none;
 
-    /* Keyboard scrollback: Shift+PageUp / Shift+PageDown */
     if (shift && !ctrl && !lalt && !ralt) {
         const TerminalScreen *scr = terminal_screen(ctx->pane->term);
         int page = scr && scr->rows > 1 ? scr->rows - 1 : 10;
         int max_sb = terminal_scrollback_count(ctx->pane->term);
         if (key == SDLK_PAGEUP) {
             ctx->pane->scrollback_offset += page;
-            if (ctx->pane->scrollback_offset > max_sb) {
-                ctx->pane->scrollback_offset = max_sb;
-            }
+            if (ctx->pane->scrollback_offset > max_sb) ctx->pane->scrollback_offset = max_sb;
             ctx->pane->dirty = true;
-            if (ctx->needs_redraw) {
-                *ctx->needs_redraw = true;
-            }
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
             return none;
         }
         if (key == SDLK_PAGEDOWN) {
             ctx->pane->scrollback_offset -= page;
-            if (ctx->pane->scrollback_offset < 0) {
-                ctx->pane->scrollback_offset = 0;
-            }
+            if (ctx->pane->scrollback_offset < 0) ctx->pane->scrollback_offset = 0;
             ctx->pane->dirty = true;
-            if (ctx->needs_redraw) {
-                *ctx->needs_redraw = true;
-            }
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
             return none;
         }
+    }
+
+    /* Kitty Keyboard Protocol encoding when active */
+    uint32_t kflags = terminal_kitty_kbd_flags(ctx->pane->term);
+    if (kflags != 0 && try_send_kitty_key(ctx, key, shift, lalt, ctrl, kflags)) {
+        return none;
     }
 
     bool decckm = terminal_app_cursor_keys(ctx->pane->term);
 
     switch (key) {
     case SDLK_RETURN:
-    case SDLK_KP_ENTER:
-        send_key_seq(ctx, "\r", lalt);
-        return none;
-    case SDLK_BACKSPACE:
-        send_key_seq(ctx, "\x7f", lalt);
-        return none;
+    case SDLK_KP_ENTER: send_key_seq(ctx, "\r", lalt); return none;
+    case SDLK_BACKSPACE: send_key_seq(ctx, "\x7f", lalt); return none;
     case SDLK_TAB:
-        if (shift && !lalt) {
-            send_key_seq(ctx, "\x1b[Z", false);
-        } else {
-            send_key_seq(ctx, "\t", lalt);
-        }
+        send_key_seq(ctx, (shift && !lalt) ? "\x1b[Z" : "\t", (shift && !lalt) ? false : lalt);
         return none;
-    case SDLK_ESCAPE:
-        send_key_seq(ctx, "\x1b", false);
-        return none;
-    case SDLK_DELETE:
-        send_key_seq(ctx, "\x1b[3~", lalt);
-        return none;
-    case SDLK_INSERT:
-        send_key_seq(ctx, "\x1b[2~", lalt);
-        return none;
-    case SDLK_PAGEUP:
-        send_key_seq(ctx, "\x1b[5~", lalt);
-        return none;
-    case SDLK_PAGEDOWN:
-        send_key_seq(ctx, "\x1b[6~", lalt);
-        return none;
-    case SDLK_UP:
-        send_key_seq(ctx, decckm ? "\x1bOA" : "\x1b[A", lalt);
-        return none;
-    case SDLK_DOWN:
-        send_key_seq(ctx, decckm ? "\x1bOB" : "\x1b[B", lalt);
-        return none;
-    case SDLK_RIGHT:
-        send_key_seq(ctx, decckm ? "\x1bOC" : "\x1b[C", lalt);
-        return none;
-    case SDLK_LEFT:
-        send_key_seq(ctx, decckm ? "\x1bOD" : "\x1b[D", lalt);
-        return none;
-    case SDLK_HOME:
-        send_key_seq(ctx, decckm ? "\x1bOH" : "\x1b[H", lalt);
-        return none;
-    case SDLK_END:
-        send_key_seq(ctx, decckm ? "\x1bOF" : "\x1b[F", lalt);
-        return none;
+    case SDLK_ESCAPE:   send_key_seq(ctx, "\x1b", false); return none;
+    case SDLK_DELETE:   send_key_seq(ctx, "\x1b[3~", lalt); return none;
+    case SDLK_INSERT:   send_key_seq(ctx, "\x1b[2~", lalt); return none;
+    case SDLK_PAGEUP:   send_key_seq(ctx, "\x1b[5~", lalt); return none;
+    case SDLK_PAGEDOWN: send_key_seq(ctx, "\x1b[6~", lalt); return none;
+    case SDLK_UP:       send_key_seq(ctx, decckm ? "\x1bOA" : "\x1b[A", lalt); return none;
+    case SDLK_DOWN:     send_key_seq(ctx, decckm ? "\x1bOB" : "\x1b[B", lalt); return none;
+    case SDLK_RIGHT:    send_key_seq(ctx, decckm ? "\x1bOC" : "\x1b[C", lalt); return none;
+    case SDLK_LEFT:     send_key_seq(ctx, decckm ? "\x1bOD" : "\x1b[D", lalt); return none;
+    case SDLK_HOME:     send_key_seq(ctx, decckm ? "\x1bOH" : "\x1b[H", lalt); return none;
+    case SDLK_END:      send_key_seq(ctx, decckm ? "\x1bOF" : "\x1b[F", lalt); return none;
     case SDLK_F1:  send_key_seq(ctx, "\x1bOP", false); return none;
     case SDLK_F2:  send_key_seq(ctx, "\x1bOQ", false); return none;
     case SDLK_F3:  send_key_seq(ctx, "\x1bOR", false); return none;
@@ -663,36 +601,19 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
     case SDLK_F10: send_key_seq(ctx, "\x1b[21~", false); return none;
     case SDLK_F11: send_key_seq(ctx, "\x1b[23~", false); return none;
     case SDLK_F12: send_key_seq(ctx, "\x1b[24~", false); return none;
-    default:
-        break;
+    default: break;
     }
 
-    /* Ctrl chords */
     if (ctrl && !ralt) {
         uint8_t byte = 0;
         bool matched = false;
-        if (key >= SDLK_A && key <= SDLK_Z) {
-            byte = (uint8_t)(key - SDLK_A + 1);
-            matched = true;
-        } else if (key == SDLK_SPACE || key == SDLK_2) {
-            byte = 0x00u;
-            matched = true;
-        } else if (key == SDLK_LEFTBRACKET) {
-            byte = 0x1Bu;
-            matched = true;
-        } else if (key == SDLK_BACKSLASH) {
-            byte = 0x1Cu;
-            matched = true;
-        } else if (key == SDLK_RIGHTBRACKET) {
-            byte = 0x1Du;
-            matched = true;
-        } else if (key == SDLK_6 || key == SDLK_CARET) {
-            byte = 0x1Eu;
-            matched = true;
-        } else if (key == SDLK_MINUS || key == SDLK_UNDERSCORE || key == SDLK_SLASH) {
-            byte = 0x1Fu;
-            matched = true;
-        }
+        if (key >= SDLK_A && key <= SDLK_Z) { byte = (uint8_t)(key - SDLK_A + 1); matched = true; }
+        else if (key == SDLK_SPACE || key == SDLK_2) { byte = 0x00u; matched = true; }
+        else if (key == SDLK_LEFTBRACKET) { byte = 0x1Bu; matched = true; }
+        else if (key == SDLK_BACKSLASH) { byte = 0x1Cu; matched = true; }
+        else if (key == SDLK_RIGHTBRACKET) { byte = 0x1Du; matched = true; }
+        else if (key == SDLK_6 || key == SDLK_CARET) { byte = 0x1Eu; matched = true; }
+        else if (key == SDLK_MINUS || key == SDLK_UNDERSCORE || key == SDLK_SLASH) { byte = 0x1Fu; matched = true; }
 
         if (matched) {
             if (lalt) {
@@ -707,9 +628,7 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
 
     if (lalt && key >= 0x20u && key <= 0x7Eu) {
         uint8_t ch = (uint8_t)key;
-        if (shift && ch >= 'a' && ch <= 'z') {
-            ch = (uint8_t)(ch - 'a' + 'A');
-        }
+        if (shift && ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 'a' + 'A');
         uint8_t seq[2] = { 0x1Bu, ch };
         send_bytes_to_pane(ctx->pane, ctx->needs_redraw, seq, 2, true);
     }
@@ -718,12 +637,14 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
 
 void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev)
 {
-    if (!ctx || !ctx->pane || !ev || !ev->text || ev->text[0] == '\0') {
-        return;
-    }
+    if (!ctx || !ctx->pane || !ctx->pane->term || !ev || !ev->text || ev->text[0] == '\0') return;
     SDL_Keymod mod = SDL_GetModState();
     bool ralt = (mod & SDL_KMOD_RALT) != 0;
-    if (!ralt && (mod & (SDL_KMOD_CTRL | SDL_KMOD_LALT | SDL_KMOD_GUI)) != 0) {
+    if (!ralt && (mod & (SDL_KMOD_CTRL | SDL_KMOD_LALT | SDL_KMOD_GUI)) != 0) return;
+
+    /* Avoid duplicating ASCII already emitted as CSI u when REPORT_ALL_KEYS (bit 8) is set */
+    uint32_t kflags = terminal_kitty_kbd_flags(ctx->pane->term);
+    if ((kflags & 8u) != 0 && ev->text[1] == '\0' && (uint8_t)ev->text[0] < 0x80u) {
         return;
     }
     send_bytes_to_pane(ctx->pane, ctx->needs_redraw,
@@ -731,19 +652,48 @@ void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev)
 }
 
 /* --------------------------------------------------------------------------
- * Mouse tab click, pane focus, app mouse reporting, and BiDi selection
+ * Mouse tab click, pane focus, OSC 8 hyperlinks, mouse reporting, selection
  * -------------------------------------------------------------------------- */
+
+static void update_hover_hyperlink(TermInputCtx *ctx, float log_x, float log_y)
+{
+    if (!ctx || !ctx->ws || !ctx->win || !ctx->font) return;
+    float px_x = 0.0f, px_y = 0.0f;
+    window_log_to_px(ctx->win, log_x, log_y, &px_x, &px_y);
+    TermPane *pane = workspace_pane_at_pixel(ctx->ws, (int)px_x, (int)px_y);
+
+    uint64_t new_pane_id = 0;
+    uint16_t new_hl = 0;
+    if (pane && pane->term) {
+        int row = 0, vis_col = 0;
+        pane_mouse_cell(ctx, pane, log_x, log_y, &row, &vis_col);
+        int log_col = pane_vis_to_log_col(ctx, pane, row, vis_col);
+        const TerminalLine *line = terminal_get_line(pane->term, pane->scrollback_offset, row);
+        const TerminalScreen *scr = terminal_screen(pane->term);
+        if (line && line->cells && scr && log_col >= 0 && log_col < scr->columns) {
+            uint16_t hl = line->cells[log_col].hyperlink_id;
+            if (hl != 0 && terminal_hyperlink_uri(pane->term, hl) != NULL) {
+                new_pane_id = pane->id;
+                new_hl = hl;
+            }
+        }
+    }
+
+    if (new_pane_id != ctx->hover_pane_id || new_hl != ctx->hover_hyperlink_id) {
+        ctx->hover_pane_id = new_pane_id;
+        ctx->hover_hyperlink_id = new_hl;
+        window_set_pointer_cursor(ctx->win, new_hl != 0);
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
+    }
+}
 
 bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEvent *ev)
 {
-    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) {
-        return false;
-    }
+    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) return false;
 
     float px_x = 0.0f, px_y = 0.0f;
     window_log_to_px(ctx->win, ev->x, ev->y, &px_x, &px_y);
 
-    /* Tab bar click */
     int tab_bar_h = workspace_tab_bar_height(ctx->ws, ctx->win->display_scale);
     int tab_idx = workspace_tab_at_pixel(ctx->ws, ctx->win->px_w, tab_bar_h, (int)px_x, (int)px_y);
     if (tab_idx >= 0) {
@@ -760,15 +710,12 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
                     send_bytes_to_pane(new_pane, ctx->needs_redraw, (const uint8_t *)"\x1b[I", 3, false);
                 }
             }
-            if (ctx->needs_redraw) {
-                *ctx->needs_redraw = true;
-            }
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
             return true;
         }
         return false;
     }
 
-    /* Click inside split pane focuses it */
     TermPane *hit = workspace_pane_at_pixel(ctx->ws, (int)px_x, (int)px_y);
     bool focus_changed = false;
     if (hit && hit != ctx->pane) {
@@ -780,25 +727,38 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
         if (hit->term && terminal_focus_events(hit->term)) {
             send_bytes_to_pane(hit, ctx->needs_redraw, (const uint8_t *)"\x1b[I", 3, false);
         }
-        if (ctx->needs_redraw) {
-            *ctx->needs_redraw = true;
-        }
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
         focus_changed = true;
     }
 
     TermPane *pane = ctx->pane;
-    if (!pane || !pane->term) {
-        return focus_changed;
-    }
+    if (!pane || !pane->term) return focus_changed;
 
     int row = 0, vis_col = 0;
     pane_mouse_cell(ctx, pane, ev->x, ev->y, &row, &vis_col);
+    int log_col = pane_vis_to_log_col(ctx, pane, row, vis_col);
 
     SDL_Keymod mod = SDL_GetModState();
+    bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
-    TermMouseMode mode = terminal_mouse_mode(pane->term);
 
-    /* Forward mouse click to app when tracking is enabled and Shift is NOT held */
+    /* Ctrl+Click opens OSC 8 hyperlink safely via xdg-open */
+    if (ctrl && ev->button == SDL_BUTTON_LEFT) {
+        const TerminalLine *line = terminal_get_line(pane->term, pane->scrollback_offset, row);
+        const TerminalScreen *scr = terminal_screen(pane->term);
+        if (line && line->cells && scr && log_col >= 0 && log_col < scr->columns) {
+            uint16_t hl = line->cells[log_col].hyperlink_id;
+            if (hl != 0) {
+                const char *uri = terminal_hyperlink_uri(pane->term, hl);
+                if (uri) {
+                    open_uri_safe(uri);
+                    return focus_changed;
+                }
+            }
+        }
+    }
+
+    TermMouseMode mode = terminal_mouse_mode(pane->term);
     if (mode != TERM_MOUSE_NONE && !shift && pane->scrollback_offset == 0) {
         int btn = sdl_btn_to_term(ev->button);
         if (btn >= 0) {
@@ -811,11 +771,8 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
         return focus_changed;
     }
 
-    if (ev->button != SDL_BUTTON_LEFT) {
-        return focus_changed;
-    }
+    if (ev->button != SDL_BUTTON_LEFT) return focus_changed;
 
-    int log_col = pane_vis_to_log_col(ctx, pane, row, vis_col);
     int sb_count = terminal_scrollback_count(pane->term);
     int abs_row = (sb_count - pane->scrollback_offset) + row;
 
@@ -826,27 +783,20 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
     pane->sel.end_abs_row = abs_row;
     pane->sel.end_col = log_col;
     pane->dirty = true;
-    if (ctx->needs_redraw) {
-        *ctx->needs_redraw = true;
-    }
+    if (ctx->needs_redraw) *ctx->needs_redraw = true;
     return focus_changed;
 }
 
 void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev)
 {
-    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) {
-        return;
-    }
+    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) return;
     TermPane *pane = ctx->pane;
-    if (!pane || !pane->term) {
-        return;
-    }
+    if (!pane || !pane->term) return;
 
     SDL_Keymod mod = SDL_GetModState();
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
     TermMouseMode mode = terminal_mouse_mode(pane->term);
 
-    /* Active selection drag takes priority */
     if (pane->sel.active) {
         int row = 0, vis_col = 0;
         pane_mouse_cell(ctx, pane, ev->x, ev->y, &row, &vis_col);
@@ -859,22 +809,20 @@ void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev
             pane->sel.end_col = log_col;
             pane->sel.has_selection = true;
             pane->dirty = true;
-            if (ctx->needs_redraw) {
-                *ctx->needs_redraw = true;
-            }
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
         }
         return;
     }
 
-    /* Mouse motion reporting (?1002 drag or ?1003 any motion) */
+    update_hover_hyperlink(ctx, ev->x, ev->y);
+
     if (!shift && pane->scrollback_offset == 0 &&
         (mode == TERM_MOUSE_ANY || (mode == TERM_MOUSE_BUTTON && ctx->mouse_drag_pane == pane))) {
         int row = 0, vis_col = 0;
         pane_mouse_cell(ctx, pane, ev->x, ev->y, &row, &vis_col);
         if (row != ctx->last_mouse_row || vis_col != ctx->last_mouse_col) {
             int btn = (ctx->mouse_drag_pane == pane && ctx->last_mouse_btn >= 0)
-                          ? ctx->last_mouse_btn
-                          : 3; /* no button held */
+                          ? ctx->last_mouse_btn : 3;
             ctx->last_mouse_row = row;
             ctx->last_mouse_col = vis_col;
             send_mouse_report(pane, ctx->needs_redraw, btn, false, true, row, vis_col, mod);
@@ -884,9 +832,7 @@ void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev
 
 void input_handle_mouse_button_up(TermInputCtx *ctx, const SDL_MouseButtonEvent *ev)
 {
-    if (!ctx || !ev) {
-        return;
-    }
+    if (!ctx || !ev) return;
 
     SDL_Keymod mod = SDL_GetModState();
     if (ctx->mouse_drag_pane) {
@@ -903,35 +849,25 @@ void input_handle_mouse_button_up(TermInputCtx *ctx, const SDL_MouseButtonEvent 
     }
 
     TermPane *pane = ctx->pane;
-    if (!pane || ev->button != SDL_BUTTON_LEFT) {
-        return;
-    }
+    if (!pane || ev->button != SDL_BUTTON_LEFT) return;
     pane->sel.active = false;
     if (pane->sel.anchor_abs_row == pane->sel.end_abs_row &&
         pane->sel.anchor_col == pane->sel.end_col) {
         pane->sel.has_selection = false;
     }
     pane->dirty = true;
-    if (ctx->needs_redraw) {
-        *ctx->needs_redraw = true;
-    }
+    if (ctx->needs_redraw) *ctx->needs_redraw = true;
 }
 
 void input_handle_mouse_wheel(TermInputCtx *ctx, const SDL_MouseWheelEvent *ev)
 {
-    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) {
-        return;
-    }
+    if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) return;
 
     float px_x = 0.0f, px_y = 0.0f;
     window_log_to_px(ctx->win, ev->mouse_x, ev->mouse_y, &px_x, &px_y);
     TermPane *pane = workspace_pane_at_pixel(ctx->ws, (int)px_x, (int)px_y);
-    if (!pane) {
-        pane = ctx->pane;
-    }
-    if (!pane || !pane->term) {
-        return;
-    }
+    if (!pane) pane = ctx->pane;
+    if (!pane || !pane->term) return;
 
     SDL_Keymod mod = SDL_GetModState();
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
@@ -941,33 +877,22 @@ void input_handle_mouse_wheel(TermInputCtx *ctx, const SDL_MouseWheelEvent *ev)
         if (ev->y != 0.0f) {
             int row = 0, vis_col = 0;
             pane_mouse_cell(ctx, pane, ev->mouse_x, ev->mouse_y, &row, &vis_col);
-            int btn = (ev->y > 0.0f) ? 64 : 65; /* wheel up / wheel down */
+            int btn = (ev->y > 0.0f) ? 64 : 65;
             send_mouse_report(pane, ctx->needs_redraw, btn, false, false, row, vis_col, mod);
         }
         return;
     }
 
     int max_sb = terminal_scrollback_count(pane->term);
-    if (max_sb <= 0) {
-        pane->scrollback_offset = 0;
-        return;
-    }
+    if (max_sb <= 0) { pane->scrollback_offset = 0; return; }
     int delta = (int)(ev->y * 3.0f);
-    if (delta == 0 && ev->y != 0.0f) {
-        delta = ev->y > 0.0f ? 1 : -1;
-    }
+    if (delta == 0 && ev->y != 0.0f) delta = ev->y > 0.0f ? 1 : -1;
     int next = pane->scrollback_offset + delta;
-    if (next < 0) {
-        next = 0;
-    }
-    if (next > max_sb) {
-        next = max_sb;
-    }
+    if (next < 0) next = 0;
+    if (next > max_sb) next = max_sb;
     if (next != pane->scrollback_offset) {
         pane->scrollback_offset = next;
         pane->dirty = true;
-        if (ctx->needs_redraw) {
-            *ctx->needs_redraw = true;
-        }
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
     }
 }

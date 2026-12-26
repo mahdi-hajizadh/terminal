@@ -13,7 +13,10 @@ typedef struct {
     bool pending_wrap;
     uint32_t fg;
     uint32_t bg;
+    uint32_t underline_color;
     uint16_t attrs;
+    uint16_t hyperlink_id;
+    uint8_t underline_style;
     bool origin_mode;
     uint8_t charset_g0; /* 0 = ASCII, 1 = DEC Special Graphics */
     uint8_t charset_g1;
@@ -38,6 +41,11 @@ typedef struct {
     int sb_cap;
     int sb_head;        /* ring index of oldest stored line */
     int sb_count;       /* number of valid lines in ring */
+    uint64_t sb_dropped; /* monotonic count of evicted/dropped scrollback lines */
+
+    /* Kitty keyboard protocol per-screen flag stack */
+    uint32_t kbd_stack[TERM_KITTY_KBD_STACK];
+    uint8_t kbd_stack_len;
 
     ScreenSavedCursor saved;     /* DECSC / DECRC */
     ScreenSavedCursor csi_saved; /* CSI s / CSI u */
@@ -76,6 +84,8 @@ void screen_scroll_down(ScreenBuffer *sb, int top, int bottom, int count,
 /* Character placement */
 void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
                           uint32_t fg, uint32_t bg, uint16_t attrs,
+                          uint32_t ul_color, uint8_t ul_style,
+                          uint16_t hyperlink_id,
                           bool auto_wrap, bool insert_mode,
                           bool save_to_scrollback, uint32_t erase_bg);
 
@@ -86,3 +96,10 @@ const TerminalLine *screen_get_abs_line(const ScreenBuffer *sb, int abs_row);
 char *screen_extract_text(const ScreenBuffer *sb,
                           int start_row, int start_col,
                           int end_row, int end_col);
+
+/* Scrollback + live screen search helper. */
+size_t screen_search(const ScreenBuffer *sb,
+                     const char *utf8_needle,
+                     bool case_sensitive,
+                     TerminalSearchMatch *out,
+                     size_t max_matches);

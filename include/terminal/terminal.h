@@ -36,6 +36,27 @@ extern "C" {
 #define TERM_ATTR_BLINK         (1u << 6)
 #define TERM_ATTR_HIDDEN        (1u << 7)
 
+/* Underline style (SGR 4:0..5) */
+#define TERM_ULINE_NONE   0u
+#define TERM_ULINE_SINGLE 1u
+#define TERM_ULINE_DOUBLE 2u
+#define TERM_ULINE_CURLY  3u
+#define TERM_ULINE_DOTTED 4u
+#define TERM_ULINE_DASHED 5u
+
+/* Shell integration prompt mark (OSC 133) */
+#define TERM_PROMPT_NONE 0u
+#define TERM_PROMPT_A    1u /* prompt start */
+#define TERM_PROMPT_B    2u /* command input start */
+#define TERM_PROMPT_C    3u /* command output start */
+#define TERM_PROMPT_D    4u /* command finished */
+
+/* Limits */
+#define TERM_MAX_HYPERLINKS   2048u
+#define TERM_MAX_URI_BYTES    2048u
+#define TERM_KITTY_KBD_STACK  8u
+#define TERM_MAX_OSC52_BYTES  (1024u * 1024u)
+
 /* Cursor style (DECSCUSR: CSI Ps SP q) */
 typedef enum {
     TERM_CURSOR_BLOCK_BLINK     = 1, /* Ps = 0 or 1 */
@@ -60,18 +81,22 @@ typedef enum {
 
 /* color: top byte = 0 default, 1 palette index, 2 RGB */
 typedef struct {
-    uint32_t codepoint;    /* 0 = empty/erased cell, 0x20 = explicit space */
-    uint32_t combining[2]; /* up to 2 combining codepoints, 0 = unused */
+    uint32_t codepoint;       /* 0 = empty/erased cell, 0x20 = explicit space */
+    uint32_t combining[2];    /* up to 2 combining codepoints, 0 = unused */
     uint32_t foreground;
     uint32_t background;
+    uint32_t underline_color; /* SGR 58/59 (TERM_COLOR_DEFAULT = use fg) */
     uint16_t attributes;
-    uint8_t  width;        /* 1, 2, or 0 for the second half of a wide cell */
+    uint16_t hyperlink_id;    /* OSC 8 table ID (0 = none) */
+    uint8_t  underline_style; /* SGR 4:0..5 (TERM_ULINE_*) */
+    uint8_t  width;           /* 1, 2, or 0 for the second half of a wide cell */
 } TerminalCell;
 
 typedef struct {
     TerminalCell *cells;
     bool wrapped;          /* true if line soft-wrapped onto the next line */
     bool dirty;            /* set on mutation, cleared by renderer */
+    uint8_t prompt_mark;   /* OSC 133 mark (TERM_PROMPT_*) */
 } TerminalLine;
 
 /* Read-only view of the active screen and frontend-relevant modes.
@@ -91,11 +116,15 @@ typedef struct {
     bool mouse_sgr;        /* ?1006 SGR extended mouse encoding */
     bool focus_events;     /* ?1004 focus in/out reporting */
     bool sync_output;      /* ?2026 synchronized output (BSU/ESU) */
+    uint32_t kitty_kbd_flags; /* active Kitty keyboard protocol flags */
+    bool command_running;  /* OSC 133 command execution state */
+    int last_exit_code;    /* OSC 133;D exit status */
     uint64_t generation;   /* incremented whenever visible state changes */
     const TerminalLine *lines; /* array of `rows` live lines */
 } TerminalScreen;
 
 typedef struct Terminal Terminal;
+typedef struct TerminalGraphics TerminalGraphics;
 
 /* Fixed-format replies to DSR/DA written back to the PTY.
  * Never echoes untrusted PTY output. */
@@ -104,12 +133,25 @@ typedef void (*TerminalReplyFn)(void *user, const uint8_t *data, size_t len);
 /* Sanitized UTF-8 window title callback (C0/DEL/C1 stripped, <= 512 bytes). */
 typedef void (*TerminalTitleFn)(void *user, const char *utf8_title);
 
+/* Validated UTF-8 clipboard write callback from OSC 52 (NUL-terminated, <= 1 MiB). */
+typedef void (*TerminalClipboardWriteFn)(void *user, const char *utf8_text, size_t len);
+
+typedef struct {
+    int abs_row; /* 0 = oldest scrollback line, sb_count = live row 0 */
+    int col;     /* 0-based start column */
+    int len;     /* length in columns */
+} TerminalSearchMatch;
+
 typedef struct {
     int columns;
     int rows;
     int scrollback_lines;  /* 0 uses TERM_DEFAULT_SCROLLBACK (10,000) */
     TerminalReplyFn reply; /* may be NULL */
     TerminalTitleFn title; /* may be NULL */
+    TerminalClipboardWriteFn clipboard_write; /* may be NULL (OSC 52) */
+    uint32_t default_fg_rgb;     /* packed 0x00RRGGBB for OSC 10;? */
+    uint32_t default_bg_rgb;     /* packed 0x00RRGGBB for OSC 11;? */
+    uint32_t default_cursor_rgb; /* packed 0x00RRGGBB for OSC 12;? */
     void *user;
 } TerminalConfig;
 
@@ -134,6 +176,25 @@ TermMouseMode terminal_mouse_mode(const Terminal *t);
 bool terminal_mouse_sgr(const Terminal *t);
 bool terminal_focus_events(const Terminal *t);
 TermCursorStyle terminal_cursor_style(const Terminal *t);
+uint32_t terminal_kitty_kbd_flags(const Terminal *t);
+const char *terminal_hyperlink_uri(const Terminal *t, uint16_t id);
+bool terminal_command_running(const Terminal *t);
+int terminal_last_exit_code(const Terminal *t);
+int terminal_find_prompt_row(const Terminal *t, int from_abs_row, int dir);
+void terminal_set_default_colors(Terminal *t,
+                                 uint32_t fg_rgb,
+                                 uint32_t bg_rgb,
+                                 uint32_t cursor_rgb);
+const TerminalGraphics *terminal_graphics(const Terminal *t);
+
+/* Scrollback + live screen search (case-sensitive or ASCII/basic case-insensitive).
+ * Writes up to `max_matches` results to `out` (if non-NULL) and returns total
+ * number of matches found (may exceed max_matches if truncated). */
+size_t terminal_search(const Terminal *t,
+                       const char *utf8_needle,
+                       bool case_sensitive,
+                       TerminalSearchMatch *out,
+                       size_t max_matches);
 
 /* Scrollback access:
  *   terminal_scrollback_count() returns 0 while the alternate screen is active.

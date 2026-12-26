@@ -49,6 +49,16 @@ static void reset_signals_and_mask(void)
     (void)sigprocmask(SIG_SETMASK, &empty, NULL);
 }
 
+static int has_prefix_eq(const char *entry, const char *key, size_t key_len)
+{
+    for (size_t i = 0; i < key_len; i++) {
+        if (entry[i] != key[i]) {
+            return 0;
+        }
+    }
+    return entry[key_len] == '=';
+}
+
 void terminal_child_exec(const char *slave_name,
                          const char *exec_path,
                          char *const argv[],
@@ -110,6 +120,36 @@ void terminal_child_exec(const char *slave_name,
         }
     }
 
-    execve(exec_path, argv, envp);
+    /* Inject TERM_PROGRAM and TERM_PROGRAM_VERSION using a stack-allocated
+     * pointer array (strictly async-signal-safe, zero heap allocation). */
+    static char term_program_entry[] = "TERM_PROGRAM=terminal";
+    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.4.0";
+    char *merged_env[2048];
+    size_t out = 0;
+    int overflow = 0;
+
+    if (envp != NULL) {
+        for (size_t i = 0; envp[i] != NULL; i++) {
+            if (has_prefix_eq(envp[i], "TERM_PROGRAM", 12) ||
+                has_prefix_eq(envp[i], "TERM_PROGRAM_VERSION", 20)) {
+                continue;
+            }
+            if (out >= (sizeof(merged_env) / sizeof(merged_env[0])) - 3) {
+                overflow = 1;
+                break;
+            }
+            merged_env[out++] = envp[i];
+        }
+    }
+
+    char *const *exec_envp = envp;
+    if (!overflow) {
+        merged_env[out++] = term_program_entry;
+        merged_env[out++] = term_program_ver_entry;
+        merged_env[out] = NULL;
+        exec_envp = merged_env;
+    }
+
+    execve(exec_path, argv, exec_envp);
     write_errno_and_exit(err_fd, errno);
 }

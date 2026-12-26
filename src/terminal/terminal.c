@@ -1,9 +1,11 @@
 #include "terminal/terminal.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "terminal/graphics.h"
 #include "terminal/parser.h"
 #include "terminal/screen.h"
 
@@ -22,7 +24,28 @@ struct Terminal {
     /* Current SGR state */
     uint32_t fg;
     uint32_t bg;
+    uint32_t underline_color;
     uint16_t attrs;
+    uint16_t active_hyperlink_id;
+    uint8_t underline_style;
+
+    /* OSC 8 hyperlink table (index i holds ID i+1; ID 0 = none) */
+    char **hyperlink_uris;
+    size_t hyperlink_count;
+    size_t hyperlink_cap;
+
+    /* OSC 133 shell integration state */
+    bool command_running;
+    int last_exit_code;
+
+    /* OSC 10/11/12 dynamic default colors (0x00RRGGBB) */
+    uint32_t default_fg_rgb;
+    uint32_t default_bg_rgb;
+    uint32_t default_cursor_rgb;
+
+    /* Kitty Graphics Protocol state */
+    TerminalGraphics *gfx;
+    uint64_t last_gfx_sb_dropped;
 
     /* Modes */
     bool app_cursor_keys; /* DECCKM (?1) */
@@ -53,6 +76,38 @@ struct Terminal {
     TerminalScreen view;
 };
 
+static uint32_t active_kbd_flags(const ScreenBuffer *sb)
+{
+    if (!sb || sb->kbd_stack_len == 0)
+        return 0u;
+    return sb->kbd_stack[sb->kbd_stack_len - 1];
+}
+
+static void sync_gfx_prune(Terminal *t)
+{
+    if (!t || !t->gfx)
+        return;
+    if (t->primary.sb_dropped > t->last_gfx_sb_dropped) {
+        uint64_t delta = t->primary.sb_dropped - t->last_gfx_sb_dropped;
+        t->last_gfx_sb_dropped = t->primary.sb_dropped;
+        int prune = (delta > (uint64_t)INT_MAX) ? INT_MAX : (int)delta;
+        gfx_on_scrollback_prune(t->gfx, prune);
+    }
+}
+
+static void clear_hyperlinks(Terminal *t)
+{
+    if (!t)
+        return;
+    for (size_t i = 0; i < t->hyperlink_count; i++)
+        free(t->hyperlink_uris[i]);
+    free(t->hyperlink_uris);
+    t->hyperlink_uris = NULL;
+    t->hyperlink_count = 0;
+    t->hyperlink_cap = 0;
+    t->active_hyperlink_id = 0;
+}
+
 static void sync_view(Terminal *t)
 {
     ScreenBuffer *sb = t->active;
@@ -70,6 +125,9 @@ static void sync_view(Terminal *t)
     t->view.mouse_sgr = t->mouse_sgr;
     t->view.focus_events = t->focus_events;
     t->view.sync_output = t->sync_output;
+    t->view.kitty_kbd_flags = active_kbd_flags(sb);
+    t->view.command_running = t->command_running;
+    t->view.last_exit_code = t->last_exit_code;
     t->view.generation = t->generation;
     t->view.lines = sb->lines;
 }
@@ -121,7 +179,10 @@ static void save_cursor_full(const Terminal *t, const ScreenBuffer *sb,
     dst->pending_wrap = sb->pending_wrap;
     dst->fg = t->fg;
     dst->bg = t->bg;
+    dst->underline_color = t->underline_color;
     dst->attrs = t->attrs;
+    dst->hyperlink_id = t->active_hyperlink_id;
+    dst->underline_style = t->underline_style;
     dst->origin_mode = t->origin_mode;
     dst->charset_g0 = t->charset_g0;
     dst->charset_g1 = t->charset_g1;
@@ -142,7 +203,10 @@ static void restore_cursor_full(Terminal *t, ScreenBuffer *sb,
 
     t->fg = src->fg;
     t->bg = src->bg;
+    t->underline_color = src->underline_color;
     t->attrs = src->attrs;
+    t->active_hyperlink_id = src->hyperlink_id;
+    t->underline_style = src->underline_style;
     t->origin_mode = src->origin_mode;
     t->charset_g0 = src->charset_g0;
     t->charset_g1 = src->charset_g1;
@@ -283,6 +347,8 @@ static void print_one(Terminal *t, uint32_t cp, bool record_rep)
 
     screen_put_codepoint(t->active, cp,
                          t->fg, t->bg, t->attrs,
+                         t->underline_color, t->underline_style,
+                         t->active_hyperlink_id,
                          t->auto_wrap, t->insert_mode,
                          !t->alt_active, t->bg);
     if (record_rep) {
@@ -347,7 +413,12 @@ static void full_reset(Terminal *t)
 {
     t->fg = TERM_COLOR_DEFAULT;
     t->bg = TERM_COLOR_DEFAULT;
+    t->underline_color = TERM_COLOR_DEFAULT;
+    t->underline_style = TERM_ULINE_NONE;
     t->attrs = 0;
+    clear_hyperlinks(t);
+    t->command_running = false;
+    t->last_exit_code = 0;
     t->app_cursor_keys = false;
     t->origin_mode = false;
     t->auto_wrap = true;
@@ -377,6 +448,7 @@ static void full_reset(Terminal *t)
     screen_clear_scrollback(&t->primary);
     memset(&t->primary.saved, 0, sizeof(t->primary.saved));
     memset(&t->primary.csi_saved, 0, sizeof(t->primary.csi_saved));
+    t->primary.kbd_stack_len = 0;
 
     t->alt.scroll_top = 0;
     t->alt.scroll_bottom = t->alt.rows - 1;
@@ -387,6 +459,11 @@ static void full_reset(Terminal *t)
     screen_erase_display(&t->alt, 2, TERM_COLOR_DEFAULT);
     memset(&t->alt.saved, 0, sizeof(t->alt.saved));
     memset(&t->alt.csi_saved, 0, sizeof(t->alt.csi_saved));
+    t->alt.kbd_stack_len = 0;
+
+    if (t->gfx)
+        gfx_reset(t->gfx);
+    t->last_gfx_sb_dropped = t->primary.sb_dropped;
 
     t->generation++;
 }
@@ -395,6 +472,9 @@ static void soft_reset(Terminal *t)
 {
     t->fg = TERM_COLOR_DEFAULT;
     t->bg = TERM_COLOR_DEFAULT;
+    t->underline_color = TERM_COLOR_DEFAULT;
+    t->underline_style = TERM_ULINE_NONE;
+    t->active_hyperlink_id = 0;
     t->attrs = 0;
     t->app_cursor_keys = false;
     t->origin_mode = false;
@@ -412,6 +492,7 @@ static void soft_reset(Terminal *t)
     sb->scroll_bottom = sb->rows - 1;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->kbd_stack_len = 0;
     memset(&sb->saved, 0, sizeof(sb->saved));
     memset(&sb->csi_saved, 0, sizeof(sb->csi_saved));
     t->generation++;
@@ -429,11 +510,15 @@ static void screen_alignment_test(Terminal *t)
             cell->combining[1] = 0;
             cell->foreground = TERM_COLOR_DEFAULT;
             cell->background = TERM_COLOR_DEFAULT;
+            cell->underline_color = TERM_COLOR_DEFAULT;
             cell->attributes = 0;
+            cell->hyperlink_id = 0;
+            cell->underline_style = TERM_ULINE_NONE;
             cell->width = 1;
         }
         line->wrapped = false;
         line->dirty = true;
+        line->prompt_mark = TERM_PROMPT_NONE;
     }
     sb->scroll_top = 0;
     sb->scroll_bottom = sb->rows - 1;
@@ -580,6 +665,8 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
     if (csi->param_count == 0) {
         t->fg = TERM_COLOR_DEFAULT;
         t->bg = TERM_COLOR_DEFAULT;
+        t->underline_color = TERM_COLOR_DEFAULT;
+        t->underline_style = TERM_ULINE_NONE;
         t->attrs = 0;
         return;
     }
@@ -590,6 +677,8 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
         case 0:
             t->fg = TERM_COLOR_DEFAULT;
             t->bg = TERM_COLOR_DEFAULT;
+            t->underline_color = TERM_COLOR_DEFAULT;
+            t->underline_style = TERM_ULINE_NONE;
             t->attrs = 0;
             break;
         case 1:
@@ -602,7 +691,19 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
             t->attrs |= TERM_ATTR_ITALIC;
             break;
         case 4:
-            t->attrs |= TERM_ATTR_UNDERLINE;
+            if (csi->params[i].subparam_count > 0) {
+                uint16_t sub = csi->params[i].subparams[0];
+                if (sub == 0) {
+                    t->attrs &= (uint16_t)~TERM_ATTR_UNDERLINE;
+                    t->underline_style = TERM_ULINE_NONE;
+                } else if (sub <= 5) {
+                    t->attrs |= TERM_ATTR_UNDERLINE;
+                    t->underline_style = (uint8_t)sub;
+                }
+            } else {
+                t->attrs |= TERM_ATTR_UNDERLINE;
+                t->underline_style = TERM_ULINE_SINGLE;
+            }
             break;
         case 5:
             t->attrs |= TERM_ATTR_BLINK;
@@ -624,6 +725,7 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
             break;
         case 24:
             t->attrs &= (uint16_t)~TERM_ATTR_UNDERLINE;
+            t->underline_style = TERM_ULINE_NONE;
             break;
         case 25:
             t->attrs &= (uint16_t)~TERM_ATTR_BLINK;
@@ -648,6 +750,12 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
             break;
         case 49:
             t->bg = TERM_COLOR_DEFAULT;
+            break;
+        case 58:
+            handle_sgr_extended(csi, &i, &t->underline_color);
+            break;
+        case 59:
+            t->underline_color = TERM_COLOR_DEFAULT;
             break;
         default:
             if (code >= 30 && code <= 37)
@@ -816,6 +924,42 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         if (csi->private_marker == '?' &&
             (csi->final_byte == 'h' || csi->final_byte == 'l')) {
             handle_mode(t, csi, csi->final_byte == 'h');
+        } else if (csi->final_byte == 'u') {
+            /* Kitty Keyboard Protocol */
+            if (csi->private_marker == '>') {
+                uint32_t flags = (uint32_t)csi_param_default(csi, 0, 0, false);
+                if (sb->kbd_stack_len == TERM_KITTY_KBD_STACK) {
+                    memmove(sb->kbd_stack, sb->kbd_stack + 1,
+                            (TERM_KITTY_KBD_STACK - 1u) * sizeof(uint32_t));
+                    sb->kbd_stack[TERM_KITTY_KBD_STACK - 1u] = flags;
+                } else {
+                    sb->kbd_stack[sb->kbd_stack_len++] = flags;
+                }
+            } else if (csi->private_marker == '<') {
+                int n = csi_param_default(csi, 0, 1, true);
+                if (n >= (int)sb->kbd_stack_len)
+                    sb->kbd_stack_len = 0;
+                else
+                    sb->kbd_stack_len = (uint8_t)(sb->kbd_stack_len - n);
+            } else if (csi->private_marker == '?') {
+                uint32_t flags = active_kbd_flags(sb);
+                char buf[32];
+                int n = snprintf(buf, sizeof(buf), "\x1b[?%uu", (unsigned)flags);
+                if (n > 0 && (size_t)n < sizeof(buf))
+                    send_reply(t, buf, (size_t)n);
+            } else if (csi->private_marker == '=') {
+                uint32_t flags = (uint32_t)csi_param_default(csi, 0, 0, false);
+                int mode = csi_param_default(csi, 1, 1, true);
+                if (sb->kbd_stack_len == 0)
+                    sb->kbd_stack[sb->kbd_stack_len++] = 0u;
+                uint32_t *top = &sb->kbd_stack[sb->kbd_stack_len - 1];
+                if (mode == 1)
+                    *top = flags;
+                else if (mode == 2)
+                    *top |= flags;
+                else if (mode == 3)
+                    *top &= ~flags;
+            }
         } else if (csi->private_marker == '>') {
             if (csi->final_byte == 'c') {
                 /* Secondary DA */
@@ -976,8 +1120,14 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         }
         break;
     case 'J': /* ED */
-        screen_erase_display(sb, csi_param_default(csi, 0, 0, false), t->bg);
-        t->generation++;
+        {
+            int mode = csi_param_default(csi, 0, 0, false);
+            int old_sb = t->primary.sb_count;
+            screen_erase_display(sb, mode, t->bg);
+            if (sb == &t->primary && mode == 3 && t->gfx && old_sb > 0)
+                gfx_on_scrollback_prune(t->gfx, old_sb);
+            t->generation++;
+        }
         break;
     case 'K': /* EL */
         screen_erase_line(sb, csi_param_default(csi, 0, 0, false), t->bg);
@@ -1120,12 +1270,251 @@ static size_t utf8_seq_len(uint8_t lead)
     return 0;
 }
 
+static bool ascii_ieq_prefix(const char *s, size_t len, const char *prefix)
+{
+    size_t plen = strlen(prefix);
+    if (len < plen)
+        return false;
+    for (size_t i = 0; i < plen; i++) {
+        char a = s[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+static uint16_t intern_hyperlink(Terminal *t, const char *uri, size_t len)
+{
+    if (!uri || len == 0)
+        return 0;
+
+    /* Strict scheme allowlist (case-insensitive). */
+    if (!ascii_ieq_prefix(uri, len, "http://") &&
+        !ascii_ieq_prefix(uri, len, "https://") &&
+        !ascii_ieq_prefix(uri, len, "file://") &&
+        !ascii_ieq_prefix(uri, len, "mailto:")) {
+        return 0;
+    }
+
+    /* Strip control bytes & cap at TERM_MAX_URI_BYTES without splitting UTF-8. */
+    char clean[TERM_MAX_URI_BYTES + 1];
+    size_t clen = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t b = (uint8_t)uri[pos];
+        if (b < 0x20u || b == 0x7Fu) {
+            pos++;
+            continue;
+        }
+        if (b == 0xC2u && pos + 1 < len &&
+            (uint8_t)uri[pos + 1] >= 0x80u && (uint8_t)uri[pos + 1] <= 0x9Fu) {
+            pos += 2;
+            continue;
+        }
+        size_t slen = utf8_seq_len(b);
+        if (slen == 0 || pos + slen > len) {
+            pos++;
+            continue;
+        }
+        bool valid = true;
+        for (size_t k = 1; k < slen; k++) {
+            if (((uint8_t)uri[pos + k] & 0xC0u) != 0x80u) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            pos++;
+            continue;
+        }
+        if (clen + slen > TERM_MAX_URI_BYTES)
+            break;
+        memcpy(clean + clen, uri + pos, slen);
+        clen += slen;
+        pos += slen;
+    }
+    clean[clen] = '\0';
+    if (clen == 0)
+        return 0;
+
+    /* Deduplicate existing entry. */
+    for (size_t i = 0; i < t->hyperlink_count; i++) {
+        if (strcmp(t->hyperlink_uris[i], clean) == 0)
+            return (uint16_t)(i + 1u);
+    }
+
+    if (t->hyperlink_count >= TERM_MAX_HYPERLINKS)
+        return 0;
+
+    if (t->hyperlink_count == t->hyperlink_cap) {
+        size_t ncap = t->hyperlink_cap ? t->hyperlink_cap * 2u : 32u;
+        if (ncap > TERM_MAX_HYPERLINKS)
+            ncap = TERM_MAX_HYPERLINKS;
+        char **nt = realloc(t->hyperlink_uris, ncap * sizeof(char *));
+        if (!nt)
+            return 0;
+        t->hyperlink_uris = nt;
+        t->hyperlink_cap = ncap;
+    }
+
+    char *copy = malloc(clen + 1u);
+    if (!copy)
+        return 0;
+    memcpy(copy, clean, clen + 1u);
+    t->hyperlink_uris[t->hyperlink_count++] = copy;
+    return (uint16_t)t->hyperlink_count;
+}
+
+static int b64_val(uint8_t c)
+{
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool base64_decode_strict(const uint8_t *in, size_t in_len,
+                                 char **out_buf, size_t *out_len)
+{
+    size_t max_out = (in_len / 4u + 1u) * 3u;
+    if (max_out > TERM_MAX_OSC52_BYTES + 3u)
+        max_out = TERM_MAX_OSC52_BYTES + 3u;
+
+    char *dst = malloc(max_out + 1u);
+    if (!dst)
+        return false;
+
+    uint32_t acc = 0;
+    int bits = 0;
+    int pad = 0;
+    size_t dlen = 0;
+
+    for (size_t i = 0; i < in_len; i++) {
+        uint8_t c = in[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if (c == '=') {
+            pad++;
+            if (pad > 2) {
+                free(dst);
+                return false;
+            }
+            continue;
+        }
+        if (pad > 0) {
+            /* Data byte after padding is invalid. */
+            free(dst);
+            return false;
+        }
+        int v = b64_val(c);
+        if (v < 0) {
+            free(dst);
+            return false;
+        }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (dlen >= TERM_MAX_OSC52_BYTES) {
+                free(dst);
+                return false;
+            }
+            dst[dlen++] = (char)((acc >> bits) & 0xFFu);
+        }
+    }
+
+    if ((bits == 6) || (pad == 1 && bits != 2) || (pad == 2 && bits != 4)) {
+        free(dst);
+        return false;
+    }
+
+    dst[dlen] = '\0';
+    *out_buf = dst;
+    *out_len = dlen;
+    return true;
+}
+
+static void handle_osc_color_query(Terminal *t, unsigned cmd, uint32_t rgb)
+{
+    unsigned r = (unsigned)((rgb >> 16) & 0xFFu) * 0x0101u;
+    unsigned g = (unsigned)((rgb >> 8) & 0xFFu) * 0x0101u;
+    unsigned b = (unsigned)(rgb & 0xFFu) * 0x0101u;
+    char reply[64];
+    int n = snprintf(reply, sizeof(reply),
+                     "\x1b]%u;rgb:%04x/%04x/%04x\x1b\\", cmd, r, g, b);
+    if (n > 0 && (size_t)n < sizeof(reply))
+        send_reply(t, reply, (size_t)n);
+}
+
+static void handle_osc133(Terminal *t, const uint8_t *payload, size_t len)
+{
+    if (len == 0)
+        return;
+    ScreenBuffer *sb = t->active;
+    TerminalLine *line = &sb->lines[sb->cursor_row];
+    uint8_t kind = payload[0];
+
+    switch (kind) {
+    case 'A':
+        line->prompt_mark = TERM_PROMPT_A;
+        t->command_running = false;
+        t->generation++;
+        break;
+    case 'B':
+        if (line->prompt_mark == TERM_PROMPT_NONE)
+            line->prompt_mark = TERM_PROMPT_B;
+        t->command_running = false;
+        t->generation++;
+        break;
+    case 'C':
+        if (line->prompt_mark == TERM_PROMPT_NONE)
+            line->prompt_mark = TERM_PROMPT_C;
+        t->command_running = true;
+        t->generation++;
+        break;
+    case 'D':
+        if (line->prompt_mark == TERM_PROMPT_NONE)
+            line->prompt_mark = TERM_PROMPT_D;
+        t->command_running = false;
+        if (len >= 2 && payload[1] == ';') {
+            size_t p = 2;
+            bool neg = false;
+            if (p < len && payload[p] == '-') {
+                neg = true;
+                p++;
+            }
+            long val = 0;
+            bool has_digit = false;
+            while (p < len && payload[p] >= '0' && payload[p] <= '9') {
+                has_digit = true;
+                if (val < (long)INT_MAX / 10L)
+                    val = val * 10L + (long)(payload[p] - '0');
+                p++;
+            }
+            if (has_digit) {
+                if (neg) val = -val;
+                if (val > INT_MAX) val = INT_MAX;
+                if (val < INT_MIN) val = INT_MIN;
+                t->last_exit_code = (int)val;
+            }
+        }
+        t->generation++;
+        break;
+    default:
+        break;
+    }
+}
+
 static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool truncated)
 {
     Terminal *t = user;
-    (void)truncated;
 
-    if (!data || len == 0 || !t->config.title)
+    if (!data || len == 0)
         return;
 
     /* Parse numeric OSC command before first ';'. */
@@ -1141,6 +1530,62 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
     if (!has_digit || pos >= len || data[pos] != ';')
         return;
     pos++; /* skip ';' */
+
+    const uint8_t *payload = data + pos;
+    size_t plen = len - pos;
+
+    if (cmd == 8) {
+        /* OSC 8 ; params ; URI */
+        const uint8_t *sep = memchr(payload, ';', plen);
+        if (!sep)
+            return;
+        const char *uri = (const char *)(sep + 1);
+        size_t ulen = (size_t)((payload + plen) - (sep + 1));
+        t->active_hyperlink_id = (ulen == 0) ? 0u : intern_hyperlink(t, uri, ulen);
+        return;
+    }
+
+    if (cmd == 10 || cmd == 11 || cmd == 12) {
+        if (plen == 1 && payload[0] == '?') {
+            uint32_t rgb = (cmd == 10) ? t->default_fg_rgb
+                         : (cmd == 11) ? t->default_bg_rgb
+                                       : t->default_cursor_rgb;
+            handle_osc_color_query(t, cmd, rgb);
+        }
+        return;
+    }
+
+    if (cmd == 52) {
+        if (truncated || !t->config.clipboard_write)
+            return;
+        const uint8_t *sep = memchr(payload, ';', plen);
+        if (!sep)
+            return;
+        const uint8_t *b64 = sep + 1;
+        size_t b64_len = (size_t)((payload + plen) - b64);
+        /* Ignore clipboard read query ('?') by default. */
+        if (b64_len == 1 && b64[0] == '?')
+            return;
+        if (b64_len == 0) {
+            t->config.clipboard_write(t->config.user, "", 0);
+            return;
+        }
+        char *decoded = NULL;
+        size_t dlen = 0;
+        if (base64_decode_strict(b64, b64_len, &decoded, &dlen)) {
+            t->config.clipboard_write(t->config.user, decoded, dlen);
+            free(decoded);
+        }
+        return;
+    }
+
+    if (cmd == 133) {
+        handle_osc133(t, payload, plen);
+        return;
+    }
+
+    if (!t->config.title)
+        return;
 
     /* Only handle OSC 0 and OSC 2; ignore OSC 1 and others. */
     if (cmd != 0 && cmd != 2)
@@ -1191,6 +1636,46 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
     t->config.title(t->config.user, out);
 }
 
+static void on_apc_dispatch(void *user, const uint8_t *data, size_t len, bool truncated)
+{
+    Terminal *t = user;
+    if (truncated || !t->gfx || !data || len == 0 || data[0] != 'G')
+        return;
+
+    sync_gfx_prune(t);
+
+    ScreenBuffer *sb = t->active;
+    int adv_rows = 0;
+    int adv_col = 0;
+    char reply[256];
+    size_t reply_len = 0;
+
+    bool changed = gfx_handle_apc(t->gfx, data, len,
+                                  sb->sb_count + sb->cursor_row,
+                                  sb->cursor_col,
+                                  sb->cols, sb->rows,
+                                  &adv_rows, &adv_col,
+                                  reply, sizeof(reply), &reply_len);
+    if (reply_len > 0)
+        send_reply(t, reply, reply_len);
+
+    if (adv_rows > 0) {
+        for (int i = 0; i < adv_rows; i++)
+            do_index(t);
+        sync_gfx_prune(t);
+    }
+    if (adv_col != 0) {
+        int next_col = sb->cursor_col + adv_col;
+        if (next_col < 0) next_col = 0;
+        if (next_col >= sb->cols) next_col = sb->cols - 1;
+        sb->cursor_col = next_col;
+        sb->pending_wrap = false;
+        sb->has_base_cell = false;
+    }
+    if (changed)
+        t->generation++;
+}
+
 Terminal *terminal_create(const TerminalConfig *config)
 {
     if (!config || config->columns < 1 || config->rows < 1)
@@ -1209,9 +1694,12 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->config = *config;
     t->config.scrollback_lines = sb_lines;
 
+    t->gfx = gfx_create();
     if (!screen_init(&t->primary, config->columns, config->rows, sb_lines) ||
         !screen_init(&t->alt, config->columns, config->rows, 0) ||
-        !resize_tab_stops(t, config->columns)) {
+        !resize_tab_stops(t, config->columns) ||
+        !t->gfx) {
+        gfx_destroy(t->gfx);
         free(t->tab_stops);
         screen_destroy(&t->primary);
         screen_destroy(&t->alt);
@@ -1223,7 +1711,20 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->alt_active = false;
     t->fg = TERM_COLOR_DEFAULT;
     t->bg = TERM_COLOR_DEFAULT;
+    t->underline_color = TERM_COLOR_DEFAULT;
+    t->underline_style = TERM_ULINE_NONE;
     t->attrs = 0;
+    if (config->default_fg_rgb == 0 &&
+        config->default_bg_rgb == 0 &&
+        config->default_cursor_rgb == 0) {
+        t->default_fg_rgb = 0xE6E6E6u;
+        t->default_bg_rgb = 0x1A1A1Au;
+        t->default_cursor_rgb = 0xE6E6E6u;
+    } else {
+        t->default_fg_rgb = config->default_fg_rgb & 0x00FFFFFFu;
+        t->default_bg_rgb = config->default_bg_rgb & 0x00FFFFFFu;
+        t->default_cursor_rgb = config->default_cursor_rgb & 0x00FFFFFFu;
+    }
     t->auto_wrap = true;
     t->cursor_visible = true;
     t->cursor_style = TERM_CURSOR_BLOCK;
@@ -1242,6 +1743,7 @@ Terminal *terminal_create(const TerminalConfig *config)
         .dcs_hook = NULL,
         .dcs_put = NULL,
         .dcs_unhook = NULL,
+        .apc_dispatch = on_apc_dispatch,
     };
     terminal_parser_init(&t->parser, &cbs, t);
     sync_view(t);
@@ -1253,6 +1755,7 @@ void terminal_feed(Terminal *t, const uint8_t *data, size_t len)
     if (!t || (!data && len > 0))
         return;
     terminal_parser_feed(&t->parser, data, len);
+    sync_gfx_prune(t);
     sync_view(t);
 }
 
@@ -1279,6 +1782,7 @@ bool terminal_resize(Terminal *t, int columns, int rows)
     free(t->tab_stops);
     t->tab_stops = new_tabs;
     t->tab_stop_cols = columns;
+    sync_gfx_prune(t);
     t->generation++;
     sync_view(t);
     return true;
@@ -1295,6 +1799,9 @@ void terminal_destroy(Terminal *t)
 {
     if (!t)
         return;
+    terminal_parser_destroy(&t->parser);
+    clear_hyperlinks(t);
+    gfx_destroy(t->gfx);
     free(t->tab_stops);
     screen_destroy(&t->primary);
     screen_destroy(&t->alt);
@@ -1368,6 +1875,89 @@ bool terminal_focus_events(const Terminal *t)
 TermCursorStyle terminal_cursor_style(const Terminal *t)
 {
     return t ? t->cursor_style : TERM_CURSOR_BLOCK;
+}
+
+uint32_t terminal_kitty_kbd_flags(const Terminal *t)
+{
+    return t ? active_kbd_flags(t->active) : 0u;
+}
+
+const char *terminal_hyperlink_uri(const Terminal *t, uint16_t id)
+{
+    if (!t || id == 0 || (size_t)id > t->hyperlink_count)
+        return NULL;
+    return t->hyperlink_uris[id - 1u];
+}
+
+bool terminal_command_running(const Terminal *t)
+{
+    return t ? t->command_running : false;
+}
+
+int terminal_last_exit_code(const Terminal *t)
+{
+    return t ? t->last_exit_code : 0;
+}
+
+int terminal_find_prompt_row(const Terminal *t, int from_abs_row, int dir)
+{
+    if (!t || dir == 0)
+        return -1;
+    const ScreenBuffer *sb = t->active;
+    int total = sb->sb_count + sb->rows;
+    if (total <= 0)
+        return -1;
+
+    if (dir < 0) {
+        int start = from_abs_row - 1;
+        if (start >= total) start = total - 1;
+        for (int r = start; r >= 0; r--) {
+            const TerminalLine *line = screen_get_abs_line(sb, r);
+            if (line && (line->prompt_mark == TERM_PROMPT_A ||
+                         line->prompt_mark == TERM_PROMPT_B)) {
+                return r;
+            }
+        }
+    } else {
+        int start = from_abs_row + 1;
+        if (start < 0) start = 0;
+        for (int r = start; r < total; r++) {
+            const TerminalLine *line = screen_get_abs_line(sb, r);
+            if (line && (line->prompt_mark == TERM_PROMPT_A ||
+                         line->prompt_mark == TERM_PROMPT_B)) {
+                return r;
+            }
+        }
+    }
+    return -1;
+}
+
+void terminal_set_default_colors(Terminal *t,
+                                 uint32_t fg_rgb,
+                                 uint32_t bg_rgb,
+                                 uint32_t cursor_rgb)
+{
+    if (!t)
+        return;
+    t->default_fg_rgb = fg_rgb & 0x00FFFFFFu;
+    t->default_bg_rgb = bg_rgb & 0x00FFFFFFu;
+    t->default_cursor_rgb = cursor_rgb & 0x00FFFFFFu;
+}
+
+const TerminalGraphics *terminal_graphics(const Terminal *t)
+{
+    return t ? t->gfx : NULL;
+}
+
+size_t terminal_search(const Terminal *t,
+                       const char *utf8_needle,
+                       bool case_sensitive,
+                       TerminalSearchMatch *out,
+                       size_t max_matches)
+{
+    if (!t)
+        return 0;
+    return screen_search(t->active, utf8_needle, case_sensitive, out, max_matches);
 }
 
 int terminal_scrollback_count(const Terminal *t)

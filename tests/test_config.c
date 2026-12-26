@@ -57,7 +57,14 @@ static void test_defaults(void)
     CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BLOCK);
     CHECK(cfg.cursor_blink == false);
     CHECK(cfg.bidi_enabled == true);
+    CHECK(cfg.ligatures == true);
     CHECK(cfg.confirm_multiline_paste == true);
+    CHECK(cfg.osc52_write == true);
+    CHECK(cfg.osc52_read == false);
+    CHECK(cfg.shell_integration == true);
+    CHECK(cfg.confirm_close_running == true);
+    CHECK(cfg.bold_is_bright == false);
+    CHECK(float_near(cfg.opacity, 1.0f));
     CHECK(cfg.shell[0] == '\0');
     CHECK(strcmp(cfg.theme, "charcoal") == 0);
     CHECK(cfg.bg == 0x181A1Fu);
@@ -70,13 +77,17 @@ static void test_defaults(void)
 
 static void test_themes(void)
 {
-    const char *names[] = { "charcoal", "dracula", "gruvbox", "tokyo-night", "light" };
-    uint32_t bgs[5];
+    const char *names[] = {
+        "charcoal", "dracula", "gruvbox", "tokyo-night", "light",
+        "catppuccin-mocha", "nord", "one-dark", "solarized-dark", "rose-pine"
+    };
+    const size_t n_themes = sizeof(names) / sizeof(names[0]);
+    uint32_t bgs[10];
 
     TerminalAppConfig cfg;
     config_init_defaults(&cfg);
 
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < n_themes; i++) {
         CHECK(config_apply_theme(&cfg, names[i]));
         assert_theme_distinct_and_populated(&cfg, names[i]);
         bgs[i] = cfg.bg;
@@ -97,9 +108,31 @@ static void test_themes(void)
     CHECK(TERM_CFG_COLOR_R(cfg.bg) > 0xE0u);
     CHECK(TERM_CFG_COLOR_R(cfg.fg) < 0x50u);
 
-    /* Ensure all 5 themes differ in bg from charcoal (except charcoal itself) */
-    for (size_t i = 1; i < 5; i++) {
-        CHECK(bgs[i] != bgs[0]);
+    CHECK(config_apply_theme(&cfg, "Catppuccin-Mocha"));
+    CHECK(strcmp(cfg.theme, "catppuccin-mocha") == 0);
+    CHECK(cfg.bg == 0x1E1E2Eu);
+
+    CHECK(config_apply_theme(&cfg, "NORD"));
+    CHECK(strcmp(cfg.theme, "nord") == 0);
+    CHECK(cfg.bg == 0x2E3440u);
+
+    CHECK(config_apply_theme(&cfg, "One-Dark"));
+    CHECK(strcmp(cfg.theme, "one-dark") == 0);
+    CHECK(cfg.bg == 0x282C34u);
+
+    CHECK(config_apply_theme(&cfg, "Solarized-Dark"));
+    CHECK(strcmp(cfg.theme, "solarized-dark") == 0);
+    CHECK(cfg.bg == 0x002B36u);
+
+    CHECK(config_apply_theme(&cfg, "Rose-Pine"));
+    CHECK(strcmp(cfg.theme, "rose-pine") == 0);
+    CHECK(cfg.bg == 0x191724u);
+
+    /* Ensure all 10 themes have distinct background colors */
+    for (size_t i = 0; i < n_themes; i++) {
+        for (size_t j = i + 1; j < n_themes; j++) {
+            CHECK(bgs[i] != bgs[j]);
+        }
     }
 
     /* Unknown/invalid themes fail and leave cfg unchanged */
@@ -190,6 +223,39 @@ static void test_booleans_strings_and_clamping(void)
     CHECK(cfg.cursor_blink == false);
     CHECK(cfg.bidi_enabled == true);
     CHECK(cfg.confirm_multiline_paste == true);
+
+    /* v0.4.0 Ghostty-parity booleans & opacity */
+    CHECK(config_parse_string(&cfg,
+        "ligatures = false\n"
+        "osc52_write = no\n"
+        "osc52_read = yes\n"
+        "shell_integration = 0\n"
+        "confirm_close_running = false\n"
+        "bold_is_bright = 1\n"
+        "opacity = 0.82\n"));
+    CHECK(cfg.ligatures == false);
+    CHECK(cfg.osc52_write == false);
+    CHECK(cfg.osc52_read == true);
+    CHECK(cfg.shell_integration == false);
+    CHECK(cfg.confirm_close_running == false);
+    CHECK(cfg.bold_is_bright == true);
+    CHECK(float_near(cfg.opacity, 0.82f));
+
+    /* Opacity clamping & non-finite rejection */
+    CHECK(config_parse_string(&cfg, "opacity = 0.05\n"));
+    CHECK(float_near(cfg.opacity, 0.25f));
+    CHECK(config_parse_string(&cfg, "opacity = 1.75\n"));
+    CHECK(float_near(cfg.opacity, 1.0f));
+    CHECK(config_parse_string(&cfg, "opacity = 0.65\n"));
+    CHECK(config_parse_string(&cfg, "opacity = nan\nopacity = inf\nopacity = nope\n"));
+    CHECK(float_near(cfg.opacity, 0.65f));
+    CHECK(config_parse_string(&cfg, "opacity = 1e309\n"));
+    CHECK(float_near(cfg.opacity, 1.0f));
+    CHECK(config_parse_string(&cfg, "opacity = -1e309\n"));
+    CHECK(float_near(cfg.opacity, 0.25f));
+    CHECK(config_parse_string(&cfg, "ligatures = invalid\nosc52_read = nope\n"));
+    CHECK(cfg.ligatures == false);
+    CHECK(cfg.osc52_read == true);
 
     /* Strings with quotes and inline comments */
     CHECK(config_parse_string(&cfg,

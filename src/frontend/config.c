@@ -118,6 +118,96 @@ static const TermThemePreset kThemes[] = {
             0x4183C4u, 0xA35BBBu, 0x289EB0u, 0xFFFFFFu,
         },
     },
+    {
+        .name = "catppuccin-mocha",
+        .bg = 0x1E1E2Eu,
+        .fg = 0xCDD6F4u,
+        .cursor = 0xF5E0DCu,
+        .selection = 0x45475Au,
+        .accent = 0x89B4FAu,
+        .tab_bg = 0x181825u,
+        .tab_active_bg = 0x313244u,
+        .pane_border = 0x313244u,
+        .pane_active_border = 0x89B4FAu,
+        .palette = {
+            0x45475Au, 0xF38BA8u, 0xA6E3A1u, 0xF9E2AFu,
+            0x89B4FAu, 0xF5C2E7u, 0x94E2D5u, 0xBAC2DEu,
+            0x585B70u, 0xF38BA8u, 0xA6E3A1u, 0xF9E2AFu,
+            0x89B4FAu, 0xF5C2E7u, 0x94E2D5u, 0xA6ADC8u,
+        },
+    },
+    {
+        .name = "nord",
+        .bg = 0x2E3440u,
+        .fg = 0xD8DEE9u,
+        .cursor = 0xD8DEE9u,
+        .selection = 0x434C5Eu,
+        .accent = 0x88C0D0u,
+        .tab_bg = 0x242933u,
+        .tab_active_bg = 0x3B4252u,
+        .pane_border = 0x434C5Eu,
+        .pane_active_border = 0x88C0D0u,
+        .palette = {
+            0x3B4252u, 0xBF616Au, 0xA3BE8Cu, 0xEBCB8Bu,
+            0x81A1C1u, 0xB48EADu, 0x88C0D0u, 0xE5E9F0u,
+            0x4C566Au, 0xBF616Au, 0xA3BE8Cu, 0xEBCB8Bu,
+            0x81A1C1u, 0xB48EADu, 0x8FBCBBu, 0xECEFF4u,
+        },
+    },
+    {
+        .name = "one-dark",
+        .bg = 0x282C34u,
+        .fg = 0xABB2BFu,
+        .cursor = 0x528BFFu,
+        .selection = 0x3E4451u,
+        .accent = 0x61AFEFu,
+        .tab_bg = 0x21252Bu,
+        .tab_active_bg = 0x2C313Au,
+        .pane_border = 0x3E4451u,
+        .pane_active_border = 0x61AFEFu,
+        .palette = {
+            0x282C34u, 0xE06C75u, 0x98C379u, 0xE5C07Bu,
+            0x61AFEFu, 0xC678DDu, 0x56B6C2u, 0xABB2BFu,
+            0x5C6370u, 0xE06C75u, 0x98C379u, 0xE5C07Bu,
+            0x61AFEFu, 0xC678DDu, 0x56B6C2u, 0xFFFFFFu,
+        },
+    },
+    {
+        .name = "solarized-dark",
+        .bg = 0x002B36u,
+        .fg = 0x839496u,
+        .cursor = 0x93A1A1u,
+        .selection = 0x073642u,
+        .accent = 0x268BD2u,
+        .tab_bg = 0x001E26u,
+        .tab_active_bg = 0x073642u,
+        .pane_border = 0x073642u,
+        .pane_active_border = 0x268BD2u,
+        .palette = {
+            0x073642u, 0xDC322Fu, 0x859900u, 0xB58900u,
+            0x268BD2u, 0xD33682u, 0x2AA198u, 0xEEE8D5u,
+            0x002B36u, 0xCB4B16u, 0x586E75u, 0x657B83u,
+            0x839496u, 0x6C71C4u, 0x93A1A1u, 0xFDF6E3u,
+        },
+    },
+    {
+        .name = "rose-pine",
+        .bg = 0x191724u,
+        .fg = 0xE0DEF4u,
+        .cursor = 0x524F67u,
+        .selection = 0x403D52u,
+        .accent = 0xC4A7E7u,
+        .tab_bg = 0x13111Cu,
+        .tab_active_bg = 0x1F1D2Eu,
+        .pane_border = 0x26233Au,
+        .pane_active_border = 0xC4A7E7u,
+        .palette = {
+            0x26233Au, 0xEB6F92u, 0x31748Fu, 0xF6C177u,
+            0x9CCFD8u, 0xC4A7E7u, 0xEBBCBAu, 0xE0DEF4u,
+            0x6E6A86u, 0xEB6F92u, 0x31748Fu, 0xF6C177u,
+            0x9CCFD8u, 0xC4A7E7u, 0xEBBCBAu, 0xE0DEF4u,
+        },
+    },
 };
 
 static const size_t kThemeCount = sizeof(kThemes) / sizeof(kThemes[0]);
@@ -363,7 +453,14 @@ void config_init_defaults(TerminalAppConfig *cfg)
     cfg->cursor_style = TERM_CFG_CURSOR_BLOCK;
     cfg->cursor_blink = false;
     cfg->bidi_enabled = true;
+    cfg->ligatures = true;
     cfg->confirm_multiline_paste = true;
+    cfg->osc52_write = true;
+    cfg->osc52_read = false;
+    cfg->shell_integration = true;
+    cfg->confirm_close_running = true;
+    cfg->bold_is_bright = false;
+    cfg->opacity = TERM_CFG_DEFAULT_OPACITY;
     (void)config_apply_theme(cfg, TERM_CFG_DEFAULT_THEME);
 }
 
@@ -439,8 +536,39 @@ static void apply_kv(TerminalAppConfig *cfg,
         (void)parse_bool(val, val_len, &cfg->bidi_enabled);
         return;
     }
+    if (slice_ieq(key, key_len, "ligatures")) {
+        (void)parse_bool(val, val_len, &cfg->ligatures);
+        return;
+    }
     if (slice_ieq(key, key_len, "confirm_multiline_paste")) {
         (void)parse_bool(val, val_len, &cfg->confirm_multiline_paste);
+        return;
+    }
+    if (slice_ieq(key, key_len, "osc52_write")) {
+        (void)parse_bool(val, val_len, &cfg->osc52_write);
+        return;
+    }
+    if (slice_ieq(key, key_len, "osc52_read")) {
+        (void)parse_bool(val, val_len, &cfg->osc52_read);
+        return;
+    }
+    if (slice_ieq(key, key_len, "shell_integration")) {
+        (void)parse_bool(val, val_len, &cfg->shell_integration);
+        return;
+    }
+    if (slice_ieq(key, key_len, "confirm_close_running")) {
+        (void)parse_bool(val, val_len, &cfg->confirm_close_running);
+        return;
+    }
+    if (slice_ieq(key, key_len, "bold_is_bright")) {
+        (void)parse_bool(val, val_len, &cfg->bold_is_bright);
+        return;
+    }
+    if (slice_ieq(key, key_len, "opacity")) {
+        (void)parse_clamped_float(val, val_len,
+                                  TERM_CFG_MIN_OPACITY,
+                                  TERM_CFG_MAX_OPACITY,
+                                  &cfg->opacity);
         return;
     }
 
@@ -676,8 +804,24 @@ bool config_write_example(const char *path)
         "# Enable BiDi reordering and shaping for Persian/Arabic text\n"
         "bidi_enabled = true\n"
         "\n"
+        "# Enable programming font ligatures (e.g. ->, =>, !==)\n"
+        "ligatures = true\n"
+        "\n"
         "# Confirm multi-line paste when bracketed paste mode is off\n"
         "confirm_multiline_paste = true\n"
+        "\n"
+        "# Allow OSC 52 clipboard writes (read defaults to false for security)\n"
+        "osc52_write = true\n"
+        "osc52_read = false\n"
+        "\n"
+        "# Enable Bash shell integration (OSC 133 prompt marks / OSC 7 cwd)\n"
+        "shell_integration = true\n"
+        "\n"
+        "# Warn before closing a pane or window while a command is running\n"
+        "confirm_close_running = true\n"
+        "\n"
+        "# Render bold ANSI colors 0..7 using their bright 8..15 palette entries\n"
+        "bold_is_bright = false\n"
         "\n"
         "[appearance]\n"
         "# Optional monospace font file path override (empty = auto-discover)\n"
@@ -685,6 +829,9 @@ bool config_write_example(const char *path)
         "\n"
         "# Font size in points (6.0..72.0)\n"
         "font_size = 15.0\n"
+        "\n"
+        "# Window opacity (0.25..1.0)\n"
+        "opacity = 1.0\n"
         "\n"
         "# Window padding in pixels (0..64)\n"
         "padding_x = 8\n"
@@ -695,7 +842,8 @@ bool config_write_example(const char *path)
         "cursor_blink = false\n"
         "\n"
         "[colors]\n"
-        "# Built-in themes: charcoal, dracula, gruvbox, tokyo-night, light\n"
+        "# Built-in themes: charcoal, dracula, gruvbox, tokyo-night, light,\n"
+        "#   catppuccin-mocha, nord, one-dark, solarized-dark, rose-pine\n"
         "theme = charcoal\n"
         "\n"
         "# Optional per-color hex overrides (#RRGGBB) applied on top of theme:\n"

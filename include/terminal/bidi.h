@@ -15,12 +15,14 @@ extern "C" {
 typedef struct hb_font_t hb_font_t;
 
 /* Contiguous visual run of cells on a terminal line sharing embedding parity
- * (is_rtl), shaping requirement (needs_shaping), and visual cell style. */
+ * (is_rtl), shaping requirement (needs_shaping), ligature status (is_ligature),
+ * and visual cell style. */
 typedef struct {
     int      vis_start;     /* first visual column (0-based, inclusive) */
     int      vis_len;       /* number of visual columns (> 0) */
     bool     is_rtl;        /* true if odd FriBidi embedding level */
-    bool     needs_shaping; /* true if run contains Arabic/Persian/Syriac/etc. shaping chars */
+    bool     needs_shaping; /* true if run requires HarfBuzz shaping (RTL script or LTR ligature) */
+    bool     is_ligature;   /* true for LTR programming operator ligature runs (len 2..8) */
     uint32_t foreground;    /* packed TerminalCell foreground color */
     uint32_t background;    /* packed TerminalCell background color */
     uint16_t attributes;    /* TerminalCell attribute bitmask */
@@ -62,18 +64,35 @@ void bidi_layout_free(BidiLineLayout *layout);
  * (Arabic/Persian, Syriac, NKo, Mandaic, Mongolian, Arabic presentation/ext). */
 bool bidi_codepoint_needs_shaping(uint32_t codepoint);
 
+/* Returns true if codepoint is in the standard programming ligature operator set:
+ * ! # $ % & * + - . / : ; < = > ? @ \ ^ | ~ */
+bool bidi_codepoint_is_ligature_op(uint32_t cp);
+
 /* Analyze one terminal line with ECMA-48 / standard terminal LTR base direction
  * (FRIBIDI_PAR_LTR).
  *
- * - If enabled is false, or if the line contains no RTL/shaping codepoints,
- *   takes the fast path: sets out->has_bidi = false, fills identity v2l/l2v,
- *   zeroes levels, and emits LTR style-split runs.
+ * - bidi_analyze_line_ex() additionally detects contiguous LTR programming
+ *   operator ligature runs (length 2..8, matching fg/bg/attributes/hyperlink/
+ *   underline style, no wide chars or combining marks) when ligatures_enabled
+ *   is true, emitting them with is_rtl = false, needs_shaping = true,
+ *   is_ligature = true while keeping normal ASCII/code cells unshaped.
+ * - bidi_analyze_line() calls bidi_analyze_line_ex(..., false, out) for
+ *   backwards compatibility.
+ * - If bidi_enabled is false, or if the line contains no RTL/shaping codepoints,
+ *   skips FriBidi: sets out->has_bidi = false, fills identity v2l/l2v, zeroes
+ *   levels, and emits LTR runs (still detecting ligatures if ligatures_enabled).
  * - Wide character pairs (width == 2 followed by width == 0 continuation cell)
  *   are reordered as atomic units so pairs are never split or reversed.
  * - Empty cells (codepoint == 0) are treated as neutral spaces (0x20).
  *
  * Returns true on success (out is populated), or false on invalid args / OOM.
- * Note: out->has_bidi indicates whether BiDi/shaping is actually present. */
+ * Note: out->has_bidi indicates whether BiDi/RTL shaping is actually present. */
+bool bidi_analyze_line_ex(const TerminalCell *cells,
+                          int cols,
+                          bool bidi_enabled,
+                          bool ligatures_enabled,
+                          BidiLineLayout *out);
+
 bool bidi_analyze_line(const TerminalCell *cells,
                        int cols,
                        bool enabled,

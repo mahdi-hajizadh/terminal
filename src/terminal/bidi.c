@@ -91,6 +91,36 @@ bool bidi_codepoint_needs_shaping(uint32_t cp)
     return false;
 }
 
+bool bidi_codepoint_is_ligature_op(uint32_t cp)
+{
+    switch (cp) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '/':
+    case ':':
+    case ';':
+    case '<':
+    case '=':
+    case '>':
+    case '?':
+    case '@':
+    case '\\':
+    case '^':
+    case '|':
+    case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
 static inline bool cell_may_trigger_bidi(const TerminalCell *cell)
 {
     return is_rtl_or_bidi_codepoint(cell->codepoint) ||
@@ -110,6 +140,24 @@ static inline bool cell_same_style(const TerminalCell *a, const TerminalCell *b)
     return a->foreground == b->foreground &&
            a->background == b->background &&
            a->attributes == b->attributes;
+}
+
+static inline bool cell_same_ligature_style(const TerminalCell *a, const TerminalCell *b)
+{
+    return a->foreground == b->foreground &&
+           a->background == b->background &&
+           a->attributes == b->attributes &&
+           a->hyperlink_id == b->hyperlink_id &&
+           a->underline_style == b->underline_style &&
+           a->underline_color == b->underline_color;
+}
+
+static inline bool cell_is_ligature_op(const TerminalCell *cell)
+{
+    return cell->width == 1 &&
+           cell->combining[0] == 0 &&
+           cell->combining[1] == 0 &&
+           bidi_codepoint_is_ligature_op(cell->codepoint);
 }
 
 static inline int style_cell_index(const TerminalCell *cells, int lc)
@@ -189,7 +237,93 @@ static bool ensure_run_capacity(BidiLineLayout *layout, int needed)
     return true;
 }
 
-static bool build_runs(const TerminalCell *cells, BidiLineLayout *layout)
+static bool push_run(BidiLineLayout *layout,
+                     int vis_start,
+                     int vis_len,
+                     bool is_rtl,
+                     bool needs_shaping,
+                     bool is_ligature,
+                     const TerminalCell *style_cell)
+{
+    if (!ensure_run_capacity(layout, layout->run_count + 1)) {
+        return false;
+    }
+    BidiRun *run = &layout->runs[layout->run_count++];
+    run->vis_start = vis_start;
+    run->vis_len = vis_len;
+    run->is_rtl = is_rtl;
+    run->needs_shaping = needs_shaping;
+    run->is_ligature = is_ligature;
+    run->foreground = style_cell->foreground;
+    run->background = style_cell->background;
+    run->attributes = style_cell->attributes;
+    return true;
+}
+
+static bool emit_ltr_span_with_ligatures(const TerminalCell *cells,
+                                         BidiLineLayout *layout,
+                                         int span_start,
+                                         int span_end,
+                                         bool base_needs_shaping,
+                                         const TerminalCell *style_cell)
+{
+    int seg_start = span_start;
+    bool seg_shaping = base_needs_shaping;
+    int k = span_start;
+
+    while (k < span_end) {
+        int lc = layout->v2l[k];
+        if (!cell_is_ligature_op(&cells[lc])) {
+            if (cell_needs_shaping(&cells[lc])) {
+                seg_shaping = true;
+            }
+            k++;
+            continue;
+        }
+
+        /* Measure maximal contiguous operator run with matching full style
+         * (fg/bg/attrs/hyperlink_id/underline_style/underline_color). */
+        const TerminalCell *op_style = &cells[lc];
+        int op_end = k + 1;
+        while (op_end < span_end) {
+            int olc = layout->v2l[op_end];
+            if (!cell_is_ligature_op(&cells[olc]) ||
+                !cell_same_ligature_style(&cells[olc], op_style)) {
+                break;
+            }
+            op_end++;
+        }
+
+        int op_len = op_end - k;
+        if (op_len >= 2 && op_len <= 8) {
+            if (k > seg_start) {
+                if (!push_run(layout, seg_start, k - seg_start,
+                              false, seg_shaping, false, style_cell)) {
+                    return false;
+                }
+            }
+            if (!push_run(layout, k, op_len,
+                          false, true, true, op_style)) {
+                return false;
+            }
+            seg_start = op_end;
+            seg_shaping = false;
+        }
+        k = op_end;
+    }
+
+    if (span_end > seg_start) {
+        if (!push_run(layout, seg_start, span_end - seg_start,
+                      false, seg_shaping, false, style_cell)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool build_runs(const TerminalCell *cells,
+                       BidiLineLayout *layout,
+                       bool ligatures_enabled)
 {
     int cols = layout->cols;
     layout->run_count = 0;
@@ -222,17 +356,16 @@ static bool build_runs(const TerminalCell *cells, BidiLineLayout *layout)
             j++;
         }
 
-        if (!ensure_run_capacity(layout, layout->run_count + 1)) {
-            return false;
+        if (!is_rtl && ligatures_enabled) {
+            if (!emit_ltr_span_with_ligatures(cells, layout, i, j,
+                                              false, style_cell)) {
+                return false;
+            }
+        } else {
+            if (!push_run(layout, i, j - i, is_rtl, needs_shaping, false, style_cell)) {
+                return false;
+            }
         }
-        BidiRun *run = &layout->runs[layout->run_count++];
-        run->vis_start = i;
-        run->vis_len = j - i;
-        run->is_rtl = is_rtl;
-        run->needs_shaping = needs_shaping;
-        run->foreground = style_cell->foreground;
-        run->background = style_cell->background;
-        run->attributes = style_cell->attributes;
 
         i = j;
     }
@@ -250,10 +383,11 @@ static void fill_identity(BidiLineLayout *layout, int cols)
     layout->has_bidi = false;
 }
 
-bool bidi_analyze_line(const TerminalCell *cells,
-                       int cols,
-                       bool enabled,
-                       BidiLineLayout *out)
+bool bidi_analyze_line_ex(const TerminalCell *cells,
+                          int cols,
+                          bool bidi_enabled,
+                          bool ligatures_enabled,
+                          BidiLineLayout *out)
 {
     if (!out || cols < 0 || (cols > 0 && !cells)) {
         return false;
@@ -272,7 +406,7 @@ bool bidi_analyze_line(const TerminalCell *cells,
     out->cols = cols;
 
     bool maybe_bidi = false;
-    if (enabled) {
+    if (bidi_enabled) {
         for (int i = 0; i < cols; i++) {
             if (cell_may_trigger_bidi(&cells[i])) {
                 maybe_bidi = true;
@@ -282,9 +416,9 @@ bool bidi_analyze_line(const TerminalCell *cells,
     }
 
     /* Fast path: disabled or pure LTR/ASCII/CJK line. */
-    if (!enabled || !maybe_bidi) {
+    if (!bidi_enabled || !maybe_bidi) {
         fill_identity(out, cols);
-        return build_runs(cells, out);
+        return build_runs(cells, out, ligatures_enabled);
     }
 
     /* Scratch arrays (stack for normal widths, heap for very wide lines). */
@@ -353,7 +487,7 @@ bool bidi_analyze_line(const TerminalCell *cells,
             free(unit_width);
         }
         fill_identity(out, cols);
-        return build_runs(cells, out);
+        return build_runs(cells, out, ligatures_enabled);
     }
 
     /* Expand unit reordering back to column-level v2l, l2v, and levels. */
@@ -406,7 +540,15 @@ bool bidi_analyze_line(const TerminalCell *cells,
         free(unit_width);
     }
 
-    return build_runs(cells, out);
+    return build_runs(cells, out, ligatures_enabled);
+}
+
+bool bidi_analyze_line(const TerminalCell *cells,
+                       int cols,
+                       bool enabled,
+                       BidiLineLayout *out)
+{
+    return bidi_analyze_line_ex(cells, cols, enabled, false, out);
 }
 
 int bidi_visual_to_logical(const BidiLineLayout *layout, int vis_col)

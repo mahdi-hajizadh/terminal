@@ -1,19 +1,21 @@
 # terminal
 
-A standalone native Linux x86-64 graphical terminal emulator written in C17 with two narrow NASM assembly modules (`syscall.asm` and `scan.asm`), using SDL3, SDL3_ttf, FriBidi, and HarfBuzz.
+A standalone native Linux x86-64 graphical terminal emulator written in C17 with two narrow NASM assembly modules (`syscall.asm` and `scan.asm`), using SDL3, SDL3_ttf, FriBidi, HarfBuzz, libpng, and zlib.
 
-## Features (v0.3.0)
+## Features (v0.4.0)
 
-- **Multi-tab & split panes:** Up to 16 tabs with a binary split tree per tab, crisp active/inactive borders, compact auto-hidden tab bar (hidden when only 1 tab is open), mouse focus & tab clicking, and full per-pane PTY/I/O-thread isolation
-- **Native POSIX PTY:** Bash (or configured `shell`) over `posix_openpt` + `fork` (no `libutil`), non-blocking `poll()` + `eventfd()` I/O thread per pane with bounded 256 KiB ring buffers, wakeup coalescing, and 0% idle CPU (when cursor blink is off)
-- **Persian / Arabic BiDi & shaping:** FriBidi logical/visual reordering (`v2l`/`l2v` bijective maps, zero-overhead fast path on pure LTR/ASCII/CJK lines, atomic wide-char pairs) paired with HarfBuzz shaping via SDL3_ttf (`TTF_SetFontDirection`), dedicated `NotoNaskhArabic` faces with fallback, shaped Persian tab titles, visual cursor mapping, and BiDi-aware selection copy
-- **Primary screen reflow:** Unwraps/re-wraps soft-wrapped lines across window and split resizes without phantom spaces, preserves wide-char boundaries (safe down to `1x1`), tracks cursor and saved cursor slots, trims trailing blanks into scrollback, and keeps alternate screen (`?1049`) non-reflowing
-- **Expanded VT / XTerm protocol (v0.2):** `DECSCUSR` cursor styles (block/underline/bar, steady/blink), programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS` (`ESC c`), `DECSTR` (`CSI ! p`), `DECALN` (`ESC # 8`), `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION`, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006` SGR & X10; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026` with 200 ms safety ceiling), and SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough + 16/256/24-bit RGB colors
+- **Batched GPU glyph atlas & pixel-perfect sprites:** Single `2048x2048` RGBA32 shelf-packed glyph texture atlas rendered in one batched `SDL_RenderGeometry` call and one batched `SDL_RenderFillRects` background pass per pane; pixel-snapped geometric sprites (`sprites.c`) with zero 1px seams for Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), Braille (`U+2800..U+28FF`), and Powerline (`U+E0B0..U+E0B3`)
+- **Kitty Graphics Protocol:** Inline RGB (`f=24`), RGBA (`f=32`), PNG (`f=100`, `libpng`), and zlib-compressed (`o=z`) images with chunked multi-APC transfers (`m=1`/`m=0`), `a=t`/`T`/`p`/`d`/`q` actions, z-index layering, scrollback pruning, strict `4096x4096` / `16 MiB` payload / `64 MiB` LRU memory / `1024` placement caps
+- **Kitty Keyboard Protocol:** Per-screen 8-entry flag stack (`CSI > flags u`, `< n u`, `? u`, `= flags ; mode u`) with disambiguated key encoding (`CSI codepoint ; mods u`)
+- **Multi-tab & split panes:** Up to 16 tabs with a binary split tree per tab, crisp active/inactive borders, auto-hidden compact tab bar (hidden when 1 tab is open), mouse focus & tab clicking, and full per-pane PTY/I/O-thread isolation
+- **Persian / Arabic BiDi & programming ligatures:** FriBidi logical/visual reordering (`v2l`/`l2v` bijective maps, zero-overhead fast path on pure LTR/ASCII/CJK lines, atomic wide-char pairs), HarfBuzz shaping via SDL3_ttf (`TTF_SetFontDirection`), dedicated `NotoNaskhArabic` faces with fallback, shaped Persian tab titles, visual cursor mapping, BiDi-aware selection copy, and LTR programming operator ligatures (`bidi_analyze_line_ex`, configurable via `ligatures = true`)
+- **OSC 8 hyperlinks, OSC 10/11/12 colors, OSC 52 clipboard & OSC 133 shell integration:** Clickable sanitized hyperlinks (`http://`, `https://`, `file://`, `mailto:`, `Ctrl+Click` via safe `fork`+`execvp("xdg-open")`), dynamic default color queries, write-only default OSC 52 clipboard (1 MiB Base64 cap), Bash shell integration (`assets/shell-integration/bash.sh`, `TERM_PROGRAM=terminal`, `TERM_PROGRAM_VERSION=0.4.0`), prompt jumping (`Ctrl+Shift+Up`/`Down`), and running-command close confirmation (`confirm_close_running`)
+- **In-terminal scrollback search:** `Ctrl+Shift+F` overlay bar with `Enter`/`Shift+Enter` navigation, match counter, and visible match highlighting across scrollback + live screen
+- **Primary screen reflow:** Unwraps/re-wraps soft-wrapped lines across resizes without phantom spaces, preserves wide-char boundaries (safe down to `1x1`), tracks cursor and saved cursor slots, keeps alternate screen (`?1049`) non-reflowing
+- **Expanded VT / XTerm protocol:** `DECSCUSR`, programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS`, `DECSTR`, `DECALN`, `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION`, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026`), SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough, undercurl & colored underlines (`SGR 4:0..5`, `58`/`59`), and 16/256/24-bit RGB colors
 - **SSE2 hot-path scanner:** `terminal_scan_ascii` speeds up printable-ASCII runs >= 16 bytes by 3.5x–8.0x over scalar C at `-O2` (see [docs/ABI.md](docs/ABI.md))
-- **UTF-8 & DEC ANSI parser:** Incremental decoder with maximal-subpart `U+FFFD` recovery and Paul Williams state machine with all 8-bit C1 (`0x80..0x9F`) transitions disabled in every state
-- **Fonts & HiDPI:** Real regular/bold/italic/bold-italic faces (synthetic fallback if missing), `TTF_AddFallbackFont` for Arabic/Persian, CJK, and box-drawing glyphs, per-cell glyph LRU cache (2048 entries), shaped-run LRU cache (256 entries), and live zoom (`Ctrl+=`/`Ctrl+-`/`Ctrl+0`)
-- **Configuration & themes:** XDG `config.ini` with 5 built-in theme presets (`charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`), per-color `#RRGGBB` overrides, safe clamping, and live reload (`Ctrl+Shift+R`)
-- **Paste safety:** `\r\n`/`\n` normalized to `\r`, strips C0 (keeps `\t`), `DEL`, and C1 controls, wraps bracketed paste (`?2004`), and confirms multi-line unbracketed pastes via `SDL_ShowMessageBox` (configurable via `confirm_multiline_paste`)
+- **Configuration & 10 themes:** XDG `config.ini` with `charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, and `rose-pine`, per-color `#RRGGBB` overrides, window `opacity`, `bold_is_bright`, safe clamping, and live reload (`Ctrl+Shift+R`)
+- **Native POSIX PTY & paste safety:** Non-blocking `poll()` + `eventfd()` I/O thread per pane with bounded 256 KiB ring buffers, wakeup coalescing, 0% idle CPU (blink off), paste control-byte stripping, bracketed paste (`?2004`), and multi-line unbracketed paste confirmation
 
 ## Dependencies (Ubuntu 26.04 x86-64)
 
@@ -21,7 +23,7 @@ A standalone native Linux x86-64 graphical terminal emulator written in C17 with
 - NASM (`elf64`)
 - CMake 3.25+, Ninja, and `pkg-config`
 - `libsdl3-dev` (3.x — never SDL2) and `libsdl3-ttf-dev`
-- `libharfbuzz-dev` and `libfribidi-dev`
+- `libharfbuzz-dev`, `libfribidi-dev`, `libpng-dev`, and `zlib1g-dev`
 - Installed monospace font (e.g. DejaVu Sans Mono, Noto Sans Mono, Ubuntu Mono, or Liberation Mono); recommended Arabic/Persian font (`NotoNaskhArabic-Regular.ttf` / `NotoNaskhArabic-Bold.ttf`) and CJK/symbol fallbacks
 
 ## Build & Test
@@ -34,7 +36,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Runs all 8 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `config`, and `pty`.
+Runs all 10 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `graphics`, `config`, `pty`, and `sprites`.
 
 Verify the stack is non-executable (`RW`, not `RWE`):
 
@@ -65,11 +67,18 @@ cmake --build build-fuzz
 ./build-release/terminal
 ```
 
-Install the Release binary, SVG icon, and desktop launcher (`Native Terminal`) for the current user:
+Install the Release binary, SVG icon, desktop launcher (`Native Terminal`), and Bash shell-integration script for the current user:
 
 ```bash
 cmake --install build-release
 update-desktop-database "$HOME/.local/share/applications"
+```
+
+To enable OSC 133/7 shell integration in Bash, source the installed script in `~/.bashrc`:
+
+```bash
+[ -f "$HOME/.local/share/terminal/shell-integration/bash.sh" ] && \
+    . "$HOME/.local/share/terminal/shell-integration/bash.sh"
 ```
 
 ## Keyboard & Mouse Shortcuts
@@ -77,16 +86,19 @@ update-desktop-database "$HOME/.local/share/applications"
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection / paste clipboard |
+| `Ctrl+Shift+F` | Toggle scrollback search bar (`Enter` next, `Shift+Enter` prev, `Esc` close) |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to previous / next OSC 133 prompt |
 | `Ctrl+Shift+T` | New tab |
 | `Ctrl+Shift+D` | Split pane vertically |
 | `Ctrl+Shift+E` | Split pane horizontally |
-| `Ctrl+Shift+W` | Close active pane (exits when last pane closes) |
+| `Ctrl+Shift+W` | Close active pane (exits when last pane closes; prompts if command running) |
 | `Ctrl+Shift+R` | Hot-reload `config.ini` |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Alt+1` .. `Alt+9` | Switch to tab 1–9 |
 | `Alt+Left` / `Right` / `Up` / `Down` | Move focus between split panes |
 | `Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` or wheel | Scroll scrollback history |
+| `Ctrl+Click` | Open hovered OSC 8 hyperlink via `xdg-open` |
 | `Shift` + mouse click/drag/wheel | Bypass app mouse reporting (`?9`/`?1000`/`?1002`/`?1003`) for local selection/scroll |
 | `Ctrl+C` / `Ctrl+D` | Passed directly to the active PTY line discipline |
 
@@ -96,7 +108,7 @@ Loaded on startup (and on `Ctrl+Shift+R`) from `$XDG_CONFIG_HOME/terminal/config
 
 - Comments begin with `#` or `;` (inline comments require preceding whitespace so `#RRGGBB` values stay intact).
 - `[sections]` are supported for organization.
-- Built-in `theme` presets (case-insensitive): `charcoal` (default), `dracula`, `gruvbox`, `tokyo-night`, `light`.
+- Built-in `theme` presets (case-insensitive): `charcoal` (default), `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`.
 - Keys parsed after `theme = ...` override individual `#RRGGBB` colors from the selected preset.
 
 ```ini
@@ -104,15 +116,22 @@ Loaded on startup (and on `Ctrl+Shift+R`) from `$XDG_CONFIG_HOME/terminal/config
 # shell = /bin/bash                # optional override (empty = /bin/bash)
 scrollback_lines = 10000           # clamped 0..100000
 bidi_enabled = true                # Persian/Arabic BiDi + HarfBuzz shaping
+ligatures = true                   # LTR programming operator ligatures
+shell_integration = true           # OSC 133/7 shell integration
 confirm_multiline_paste = true     # prompt before unbracketed multi-line paste
+confirm_close_running = true       # prompt before closing a running command
+osc52_write = true                 # allow OSC 52 clipboard writes (max 1 MiB)
+osc52_read = false                 # secure default: disable OSC 52 reads
 
 [appearance]
 # font_path = /path/to/font.ttf    # optional monospace override (empty = auto-discover)
 font_size = 15.0                   # clamped 6.0..72.0
+opacity = 1.0                      # window opacity, clamped 0.25..1.0
 padding_x = 8                      # clamped 0..64
 padding_y = 6                      # clamped 0..64
 cursor_style = 0                   # 0/block, 1/underline, 2/bar
 cursor_blink = false
+bold_is_bright = false             # map bold ANSI 0..7 to bright 8..15
 
 [colors]
 theme = charcoal
@@ -132,15 +151,14 @@ Booleans accept `true`/`false`, `yes`/`no`, or `1`/`0`. Invalid values and unkno
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — layering, BiDi/shaping pipeline, multi-pane lifecycle, threading, PTY lifecycle, security model
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — supported DEC ANSI / XTerm sequences, modes, reflow behavior, and known gaps
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — layering, GPU atlas, sprites, Kitty graphics, BiDi/ligature pipeline, multi-pane lifecycle, threading, PTY lifecycle, security model
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — supported DEC ANSI / XTerm / Kitty sequences, OSC 8/10/11/12/52/133, reflow behavior, and known gaps
 - [docs/ABI.md](docs/ABI.md) — System V AMD64 & syscall ABI notes, SSE2 algorithm, `-O2` benchmark results
 
-## Known Limitations (v0.3.0)
+## Known Limitations (v0.4.0)
 
-- No OSC 52 clipboard access, OSC 8 hyperlinks, or programming ligatures.
-- No curly/colored underlines (standard underline only) and no audible bell.
-- No GUI settings panel (configured via `config.ini` + `Ctrl+Shift+R`).
+- Kitty Graphics supports direct transmission (`t=d`); file/shared-memory mediums (`t=f`/`t`/`s`) are rejected.
+- No Sixel graphics, audible bell, or GUI settings panel (configured via `config.ini` + `Ctrl+Shift+R`).
 
 ## License
 

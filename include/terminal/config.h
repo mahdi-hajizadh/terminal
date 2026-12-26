@@ -22,6 +22,10 @@ extern "C" {
 #define TERM_CFG_MIN_PADDING 0
 #define TERM_CFG_MAX_PADDING 64
 
+#define TERM_CFG_DEFAULT_OPACITY 1.0f
+#define TERM_CFG_MIN_OPACITY 0.25f
+#define TERM_CFG_MAX_OPACITY 1.0f
+
 #define TERM_CFG_CURSOR_BLOCK 0
 #define TERM_CFG_CURSOR_UNDERLINE 1
 #define TERM_CFG_CURSOR_BAR 2
@@ -42,9 +46,16 @@ typedef struct {
     int cursor_style;             /* Default 0 (0=block, 1=underline, 2=bar) */
     bool cursor_blink;            /* Default false */
     bool bidi_enabled;            /* Default true */
+    bool ligatures;               /* Default true (programming font ligatures) */
     bool confirm_multiline_paste; /* Default true */
+    bool osc52_write;             /* Default true (allow OSC 52 clipboard write) */
+    bool osc52_read;              /* Default false (secure default: deny read) */
+    bool shell_integration;       /* Default true (OSC 133/7 integration) */
+    bool confirm_close_running;   /* Default true (warn closing active command) */
+    bool bold_is_bright;          /* Default false (render bold ANSI 0..7 bright) */
+    float opacity;                /* Default 1.0f, clamped [0.25f, 1.0f] */
     char shell[256];              /* Optional override; empty = /bin/bash */
-    char theme[64];               /* Default "charcoal"; built-in presets below */
+    char theme[64];               /* Default "charcoal"; 10 built-in presets */
 
     /* Packed 0x00RRGGBB colors populated by theme and overridable per key */
     uint32_t bg;
@@ -63,7 +74,8 @@ typedef struct {
 void config_init_defaults(TerminalAppConfig *cfg);
 
 /* Apply a named built-in theme preset ("charcoal", "dracula", "gruvbox",
- * "tokyo-night", "light"). Returns true if the theme was recognized and
+ * "tokyo-night", "light", "catppuccin-mocha", "nord", "one-dark",
+ * "solarized-dark", "rose-pine"). Returns true if the theme was recognized and
  * applied; returns false (leaving cfg unchanged) if unknown or invalid. */
 bool config_apply_theme(TerminalAppConfig *cfg, const char *theme_name);
 

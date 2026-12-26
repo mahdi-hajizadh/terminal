@@ -12,6 +12,8 @@
 #define TERM_PARSER_MAX_INTERMEDIATES 4u
 #define TERM_PARSER_MAX_PARAM_VALUE   65535u
 #define TERM_PARSER_MAX_STRING_LEN    4096u
+#define TERM_PARSER_MAX_OSC52_LEN     1500000u
+#define TERM_PARSER_MAX_APC_LEN       (16u * 1024u * 1024u)
 
 /* One CSI (or DCS) parameter slot, with optional ':' sub-parameters
  * (e.g. SGR 38:2::R:G:B or 38:5:idx). */
@@ -65,6 +67,14 @@ typedef struct {
     void (*dcs_hook)(void *user, const TerminalCsi *header);
     void (*dcs_put)(void *user, uint8_t byte);
     void (*dcs_unhook)(void *user);
+
+    /* APC string dispatch on ST (ESC \). Used for Kitty Graphics Protocol.
+     * data is raw bytes (not NUL-terminated), capped at TERM_PARSER_MAX_APC_LEN.
+     * When NULL, APC bodies are consumed without heap allocation. */
+    void (*apc_dispatch)(void *user,
+                         const uint8_t *data,
+                         size_t len,
+                         bool truncated);
 } TerminalParserCallbacks;
 
 /* DEC ANSI parser states (Paul Williams state machine adapted for UTF-8).
@@ -120,6 +130,16 @@ typedef struct {
     uint8_t                 osc_buf[TERM_PARSER_MAX_STRING_LEN];
     size_t                  osc_len;
     bool                    osc_truncated;
+    uint8_t                *osc_dyn;
+    size_t                  osc_dyn_cap;
+    bool                    osc_is_52;
+
+    /* Lazily allocated buffer for APC payloads (only when apc_dispatch != NULL). */
+    bool                    in_apc;
+    uint8_t                *apc_buf;
+    size_t                  apc_len;
+    size_t                  apc_cap;
+    bool                    apc_truncated;
 
     /* Bounded byte counter for DCS / SOS / PM / APC consumption tracking. */
     size_t                  str_len;
@@ -133,6 +153,9 @@ void terminal_parser_init(TerminalParser *p,
 
 /* Reset parser state back to GROUND, preserving registered callbacks. */
 void terminal_parser_reset(TerminalParser *p);
+
+/* Free any lazily allocated dynamic OSC 52 / APC buffers. */
+void terminal_parser_destroy(TerminalParser *p);
 
 /* Feed an arbitrary chunk of PTY output bytes into the parser.
  * State persists across calls; feeding byte-by-byte produces identical events. */

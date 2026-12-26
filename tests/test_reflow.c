@@ -387,6 +387,29 @@ static void test_stress_random_resizes(void)
     terminal_destroy(t);
 }
 
+static void test_prompt_mark_and_styles_reflow(void)
+{
+    Terminal *t = make_term(20, 6, 50);
+    feed_str(t, "\x1b]133;A\x07\x1b]8;;https://example.com\x07\x1b[4:3;58;2;200;100;50m0123456789abcdefghij\x1b]8;;\x07");
+    CHECK(terminal_find_prompt_row(t, 10, -1) == 0);
+
+    CHECK(terminal_resize(t, 5, 6));
+    assert_invariants(t, 50);
+    CHECK(terminal_find_prompt_row(t, 10, -1) == 0);
+    CHECK(cell_at(t, 2, 0)->underline_style == TERM_ULINE_CURLY);
+    CHECK(cell_at(t, 2, 0)->underline_color == TERM_COLOR_PACK_RGB(200, 100, 50));
+    CHECK(cell_at(t, 2, 0)->hyperlink_id != 0);
+    CHECK(strcmp(terminal_hyperlink_uri(t, cell_at(t, 2, 0)->hyperlink_id),
+                 "https://example.com") == 0);
+
+    CHECK(terminal_resize(t, 20, 6));
+    assert_invariants(t, 50);
+    CHECK(terminal_find_prompt_row(t, 10, -1) == 0);
+    CHECK(cell_at(t, 0, 19)->underline_style == TERM_ULINE_CURLY);
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -398,6 +421,7 @@ int main(void)
     test_scrollback_cap_and_height_resize();
     test_alt_screen_no_reflow();
     test_stress_random_resizes();
+    test_prompt_mark_and_styles_reflow();
 
     printf("test_reflow: all tests passed\n");
     return 0;

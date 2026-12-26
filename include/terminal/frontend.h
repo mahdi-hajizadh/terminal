@@ -8,25 +8,32 @@
 
 #include "terminal/bidi.h"
 #include "terminal/config.h"
+#include "terminal/graphics.h"
 #include "terminal/pty.h"
+#include "terminal/sprites.h"
 #include "terminal/terminal.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Cache and timing constants */
+/* Cache, atlas, and timing constants */
 #define TERM_DEFAULT_FONT_PT     15.0f
-#define TERM_GLYPH_CACHE_CAP     2048u
-#define TERM_GLYPH_CACHE_BUCKETS 4096u
+#define TERM_ATLAS_SIZE          2048
+#define TERM_ATLAS_PAD           1
+#define TERM_GLYPH_CACHE_CAP     4096u
+#define TERM_GLYPH_CACHE_BUCKETS 8192u
 #define TERM_RUN_CACHE_CAP       256u
 #define TERM_RUN_CACHE_BUCKETS   512u
+#define TERM_GFX_CACHE_CAP       256u
 #define TERM_FRAME_INTERVAL_MS   16u
 #define TERM_CURSOR_BLINK_MS     530u
 #define TERM_SYNC_TIMEOUT_MS     200u
 #define TERM_MAX_TABS            16
 #define TERM_MAX_TOTAL_PANES     64
 #define TERM_TAB_BAR_LOGICAL_H   28
+#define TERM_SEARCH_BAR_LOGICAL_H 30
+#define TERM_SEARCH_MAX_QUERY    255
 
 /* Glyph style bits for font caches */
 #define TERM_FONT_STYLE_BOLD   (1u << 0)
@@ -44,7 +51,7 @@ static inline SDL_Color term_cfg_color(uint32_t rgb, uint8_t alpha)
 }
 
 /* --------------------------------------------------------------------------
- * Font, glyph cache, and shaped-run LRU cache (src/frontend/font.c)
+ * Font, GPU shelf-packed glyph atlas, and shaped-run LRU cache (font.c)
  * -------------------------------------------------------------------------- */
 
 typedef struct {
@@ -56,13 +63,11 @@ typedef struct {
 
 typedef struct TermGlyphEntry {
     TermGlyphKey key;
-    SDL_Texture *texture;
+    float u0, v0, u1, v1; /* UV coords in TermFont.atlas */
     int tex_w;
     int tex_h;
     bool empty;
     struct TermGlyphEntry *hash_next;
-    struct TermGlyphEntry *lru_prev;
-    struct TermGlyphEntry *lru_next;
 } TermGlyphEntry;
 
 typedef struct TermRunEntry {
@@ -122,13 +127,18 @@ typedef struct {
     int cell_h;
     int ascent;
 
-    /* Per-cell glyph cache */
+    /* Single shelf-packed 2048x2048 GPU glyph texture atlas */
+    SDL_Texture *atlas;
+    int atlas_w;
+    int atlas_h;
+    int atlas_cursor_x;
+    int atlas_cursor_y;
+    int atlas_shelf_h;
+    uint64_t atlas_gen;
     TermGlyphEntry *buckets[TERM_GLYPH_CACHE_BUCKETS];
-    TermGlyphEntry *lru_head;
-    TermGlyphEntry *lru_tail;
     size_t cache_count;
 
-    /* Shaped BiDi/RTL run cache */
+    /* Shaped BiDi/RTL and LTR ligature run LRU cache */
     TermRunEntry *run_buckets[TERM_RUN_CACHE_BUCKETS];
     TermRunEntry *run_lru_head;
     TermRunEntry *run_lru_tail;
@@ -144,6 +154,7 @@ bool font_set_scale(TermFont *font, float display_scale);
 bool font_set_base_size(TermFont *font, float base_pt);
 bool font_reload(TermFont *font, const char *font_path_override, float base_pt, float display_scale);
 void font_clear_cache(TermFont *font);
+void font_reset_atlas(TermFont *font);
 void font_destroy(TermFont *font);
 
 const TermGlyphEntry *font_get_glyph(TermFont *font,
@@ -165,6 +176,9 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
+    SDL_Cursor *cursor_default;
+    SDL_Cursor *cursor_pointer;
+    bool using_pointer_cursor;
     int px_w;
     int px_h;
     int log_w;
@@ -176,6 +190,7 @@ typedef struct {
 
 bool window_create(TermWindow *win, const char *title, int init_w, int init_h);
 void window_update_metrics(TermWindow *win);
+void window_set_pointer_cursor(TermWindow *win, bool pointer);
 void window_compute_grid_in_rect(SDL_Rect px_rect,
                                  const TermFont *font,
                                  int pad_x_px,
@@ -226,10 +241,6 @@ size_t paste_queue_flush(TermPasteQueue *q, TerminalIoThread *io);
 bool paste_queue_pending(const TermPasteQueue *q);
 void paste_queue_free(TermPasteQueue *q);
 
-/* Normalize \r\n and \n -> \r, strip C0 (keep \t), DEL (0x7F), and C1
- * (U+0080..U+009F). Optionally wrap in ESC[200~ .. ESC[201~.
- * Sets *out_multiline = true if any line break was normalized.
- * Returns malloc'd NUL-terminated buffer (caller calls free()). */
 char *input_sanitize_paste(const char *src,
                            size_t len,
                            bool bracketed,
@@ -255,6 +266,9 @@ typedef struct TermPane {
     /* Synchronized output (?2026) frame-hold state */
     bool sync_holding;
     Uint64 sync_start_ms;
+
+    /* Last observed Kitty graphics generation for redraw detection */
+    uint64_t last_gfx_gen;
 
     /* Geometry assigned by workspace_compute_layout() (in window pixels) */
     SDL_Rect px_rect;
@@ -303,14 +317,8 @@ const TermTab *workspace_active_tab_const(const TermWorkspace *ws);
 TermPane *workspace_active_pane(TermWorkspace *ws);
 int workspace_total_panes(const TermWorkspace *ws);
 
-/* Add a new tab containing pane (returns pane on success, NULL if full/OOM). */
 TermPane *workspace_add_tab(TermWorkspace *ws, TermPane *pane);
-
-/* Split active pane in active tab with new_pane (returns new_pane on success). */
 TermPane *workspace_split_active(TermWorkspace *ws, TermSplitDir dir, TermPane *new_pane);
-
-/* Close a specific pane (removing its tab if last pane). Calls destroy_cb on pane.
- * Returns true if at least one tab remains, false if workspace is now empty. */
 bool workspace_close_pane(TermWorkspace *ws,
                           TermPane *pane,
                           TermPaneDestroyFn destroy_cb,
@@ -338,13 +346,38 @@ void workspace_foreach_pane(TermWorkspace *ws, TermPaneVisitFn fn, void *user);
 void workspace_destroy(TermWorkspace *ws, TermPaneDestroyFn destroy_cb, void *user);
 
 /* --------------------------------------------------------------------------
- * Renderer (src/frontend/renderer.c)
+ * Search overlay state (shared between main.c, input.c, and renderer.c)
  * -------------------------------------------------------------------------- */
+
+typedef struct {
+    bool active;
+    char query[TERM_SEARCH_MAX_QUERY + 1];
+    size_t query_len;
+    TerminalSearchMatch *matches;
+    size_t match_count;
+    size_t match_cap;
+    int current_idx;
+} TermSearchState;
+
+/* --------------------------------------------------------------------------
+ * Kitty Graphics GPU texture cache + Renderer (src/frontend/renderer.c)
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t pane_id;
+    uint32_t image_id;
+    uint64_t upload_gen;
+    uint64_t last_frame;
+    SDL_Texture *texture;
+    uint32_t tex_w;
+    uint32_t tex_h;
+} TermGfxTexEntry;
 
 typedef struct {
     bool force_redraw;
     bool blink_visible;
     Uint64 last_blink_toggle_ms;
+    uint64_t frame_seq;
     int last_px_w;
     int last_px_h;
     float last_scale;
@@ -352,14 +385,35 @@ typedef struct {
     int last_active_tab;
     uint64_t last_active_pane_id;
     int last_pane_count;
+
     BidiLineLayout bidi_scratch;
     char *run_utf8_buf;
     size_t run_utf8_cap;
+
+    /* Per-pane batched GPU draw buffers */
+    SDL_Vertex *glyph_verts;
+    size_t glyph_verts_cap;
+    int *glyph_indices;
+    size_t glyph_indices_cap;
+
+    SDL_FRect *bg_rects;
+    size_t bg_rects_cap;
+    SDL_Color *bg_colors;
+    size_t bg_colors_cap;
+
+    SDL_FPoint *curl_pts;
+    size_t curl_pts_cap;
+
+    /* Kitty graphics texture cache */
+    TermGfxTexEntry *gfx_cache;
+    size_t gfx_cache_count;
+    size_t gfx_cache_cap;
 } TermRenderState;
 
 void renderer_init(TermRenderState *rs);
 void renderer_destroy(TermRenderState *rs);
 void renderer_invalidate(TermRenderState *rs);
+void renderer_evict_pane_gfx(TermRenderState *rs, uint64_t pane_id);
 
 bool renderer_any_cursor_blink(TermWorkspace *ws, const TerminalAppConfig *cfg);
 int renderer_next_timeout_ms(const TermRenderState *rs,
@@ -382,6 +436,9 @@ void renderer_draw_workspace(TermRenderState *rs,
                              TermFont *font,
                              TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
+                             const TermSearchState *search,
+                             uint64_t hover_pane_id,
+                             uint16_t hover_hyperlink_id,
                              Uint64 now_ms);
 
 /* --------------------------------------------------------------------------
@@ -404,12 +461,15 @@ typedef enum {
     TERM_ACTION_ZOOM_IN,
     TERM_ACTION_ZOOM_OUT,
     TERM_ACTION_ZOOM_RESET,
-    TERM_ACTION_RELOAD_CONFIG
+    TERM_ACTION_RELOAD_CONFIG,
+    TERM_ACTION_SEARCH_TOGGLE,
+    TERM_ACTION_PROMPT_PREV,
+    TERM_ACTION_PROMPT_NEXT
 } TermActionKind;
 
 typedef struct {
     TermActionKind kind;
-    int index; /* for TERM_ACTION_TAB_INDEX (0-based) */
+    int index;
 } TermAction;
 
 typedef struct {
@@ -419,11 +479,14 @@ typedef struct {
     TermFont *font;
     const TerminalAppConfig *cfg;
     bool *needs_redraw;
-    /* Drag tracking for mouse reporting / selection */
+    /* Drag tracking for mouse reporting */
     TermPane *mouse_drag_pane;
     int last_mouse_btn;
     int last_mouse_row;
     int last_mouse_col;
+    /* OSC 8 hyperlink hover tracking */
+    uint64_t hover_pane_id;
+    uint16_t hover_hyperlink_id;
     BidiLineLayout bidi_scratch;
 } TermInputCtx;
 

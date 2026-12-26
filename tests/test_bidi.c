@@ -14,6 +14,7 @@
 #include <hb.h>
 
 #define NOTO_NASKH_PATH "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"
+#define DEJAVU_MONO_PATH "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 static TerminalCell make_cell(uint32_t cp, uint8_t width)
 {
@@ -548,6 +549,218 @@ static void test_harfbuzz_persian_shaping(void)
     printf("HarfBuzz shaping OK (سلام -> %zu glyphs, ligature/contextual verified)\n", salam_count);
 }
 
+static void test_programming_ligatures(void)
+{
+    /* Verify operator character set. */
+    const char *ops = "!#$%&*+-./:;<=>?@\\^|~";
+    for (const char *p = ops; *p != '\0'; p++) {
+        assert(bidi_codepoint_is_ligature_op((uint32_t)(unsigned char)*p));
+    }
+    const char *non_ops = "abcXYZ0123456789 ()[]{},\"'`_";
+    for (const char *p = non_ops; *p != '\0'; p++) {
+        assert(!bidi_codepoint_is_ligature_op((uint32_t)(unsigned char)*p));
+    }
+    assert(!bidi_codepoint_is_ligature_op(0x0633u)); /* Persian س */
+
+    TerminalCell cells[64];
+    BidiLineLayout layout;
+    bidi_layout_init(&layout);
+
+    /* Disabled ligatures fast path & backwards-compatible wrapper. */
+    const char *expr = "a->b !== c => d";
+    fill_cells_utf8(cells, 32, expr);
+    assert(bidi_analyze_line(cells, 32, true, &layout));
+    assert(!layout.has_bidi);
+    assert(layout.run_count == 1);
+    assert(!layout.runs[0].is_ligature && !layout.runs[0].needs_shaping);
+
+    assert(bidi_analyze_line_ex(cells, 32, true, false, &layout));
+    assert(!layout.has_bidi);
+    assert(layout.run_count == 1);
+    assert(!layout.runs[0].is_ligature);
+
+    /* Enabled ligatures on pure ASCII code line (no FriBidi needed, has_bidi=false). */
+    assert(bidi_analyze_line_ex(cells, 32, true, true, &layout));
+    assert(!layout.has_bidi);
+    assert_bijection_and_partition(&layout);
+
+    /* Collect ligature run strings and verify exact operator slices. */
+    int lig_count = 0;
+    const char *expected_ligs[3] = { "->", "!==", "=>" };
+    char buf[32];
+    for (int r = 0; r < layout.run_count; r++) {
+        const BidiRun *run = &layout.runs[r];
+        if (run->is_ligature) {
+            assert(!run->is_rtl);
+            assert(run->needs_shaping);
+            assert(run->vis_len >= 2 && run->vis_len <= 8);
+            assert(lig_count < 3);
+            bidi_shape_run_utf8(cells, &layout, run, buf, sizeof(buf));
+            assert(strcmp(buf, expected_ligs[lig_count]) == 0);
+            lig_count++;
+        } else {
+            assert(!run->needs_shaping);
+        }
+    }
+    assert(lig_count == 3);
+
+    /* Length bounds: len=1 and len>8 stay unshaped; len=8 is a ligature. */
+    fill_cells_utf8(cells, 64, "a + b ================ <<<<<<<< <<<<<<<<<");
+    assert(bidi_analyze_line_ex(cells, 64, true, true, &layout));
+    lig_count = 0;
+    for (int r = 0; r < layout.run_count; r++) {
+        if (layout.runs[r].is_ligature) {
+            bidi_shape_run_utf8(cells, &layout, &layout.runs[r], buf, sizeof(buf));
+            assert(strcmp(buf, "<<<<<<<<") == 0);
+            lig_count++;
+        }
+    }
+    assert(lig_count == 1);
+
+    /* Common operator tokens: <= >= :: |> <!-- --> != && || ... */
+    fill_cells_utf8(cells, 64, "<= >= :: |> <!-- --> != && || ...");
+    assert(bidi_analyze_line_ex(cells, 64, true, true, &layout));
+    const char *common[10] = { "<=", ">=", "::", "|>", "<!--", "-->", "!=", "&&", "||", "..." };
+    lig_count = 0;
+    for (int r = 0; r < layout.run_count; r++) {
+        if (layout.runs[r].is_ligature) {
+            bidi_shape_run_utf8(cells, &layout, &layout.runs[r], buf, sizeof(buf));
+            assert(lig_count < 10 && strcmp(buf, common[lig_count]) == 0);
+            lig_count++;
+        }
+    }
+    assert(lig_count == 10);
+
+    /* Style/hyperlink/underline splits mid-operator prevent ligature merging. */
+    fill_cells_utf8(cells, 16, "a->b");
+    cells[1].foreground = TERM_COLOR_PACK_RGB(255, 0, 0);
+    cells[2].foreground = TERM_COLOR_PACK_RGB(0, 255, 0);
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    for (int r = 0; r < layout.run_count; r++) {
+        assert(!layout.runs[r].is_ligature);
+    }
+
+    fill_cells_utf8(cells, 16, "a=>b");
+    cells[1].hyperlink_id = 1;
+    cells[2].hyperlink_id = 0;
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    for (int r = 0; r < layout.run_count; r++) {
+        assert(!layout.runs[r].is_ligature);
+    }
+
+    fill_cells_utf8(cells, 16, "a!=b");
+    cells[1].underline_style = TERM_ULINE_SINGLE;
+    cells[2].underline_style = TERM_ULINE_CURLY;
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    for (int r = 0; r < layout.run_count; r++) {
+        assert(!layout.runs[r].is_ligature);
+    }
+
+    fill_cells_utf8(cells, 16, "a!=b");
+    cells[1].underline_color = TERM_COLOR_PACK_RGB(255, 0, 0);
+    cells[2].underline_color = TERM_COLOR_PACK_RGB(0, 0, 255);
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    for (int r = 0; r < layout.run_count; r++) {
+        assert(!layout.runs[r].is_ligature);
+    }
+
+    /* Matching non-default hyperlink_id + underline_style still forms ligature. */
+    fill_cells_utf8(cells, 16, "a=>b");
+    cells[1].hyperlink_id = 7;
+    cells[2].hyperlink_id = 7;
+    cells[1].underline_style = TERM_ULINE_CURLY;
+    cells[2].underline_style = TERM_ULINE_CURLY;
+    cells[1].underline_color = TERM_COLOR_PACK_RGB(10, 200, 100);
+    cells[2].underline_color = TERM_COLOR_PACK_RGB(10, 200, 100);
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    lig_count = 0;
+    for (int r = 0; r < layout.run_count; r++) {
+        if (layout.runs[r].is_ligature) {
+            bidi_shape_run_utf8(cells, &layout, &layout.runs[r], buf, sizeof(buf));
+            assert(strcmp(buf, "=>") == 0);
+            lig_count++;
+        }
+    }
+    assert(lig_count == 1);
+
+    /* Combining mark on an operator blocks ligature run. */
+    fill_cells_utf8(cells, 16, "a->b");
+    cells[1].combining[0] = 0x0301u;
+    assert(bidi_analyze_line_ex(cells, 16, true, true, &layout));
+    for (int r = 0; r < layout.run_count; r++) {
+        assert(!layout.runs[r].is_ligature);
+    }
+
+    /* Wide char adjacent to ligature keeps both valid and intact. */
+    fill_cells_utf8(cells, 24, "中->文");
+    assert(bidi_analyze_line_ex(cells, 24, true, true, &layout));
+    assert_wide_pairs_intact(cells, &layout);
+    lig_count = 0;
+    for (int r = 0; r < layout.run_count; r++) {
+        if (layout.runs[r].is_ligature) {
+            bidi_shape_run_utf8(cells, &layout, &layout.runs[r], buf, sizeof(buf));
+            assert(strcmp(buf, "->") == 0);
+            lig_count++;
+        }
+    }
+    assert(lig_count == 1);
+
+    /* Mixed Persian + code ligatures on the same line. */
+    fill_cells_utf8(cells, 40, "x->y سلام z!==w");
+    assert(bidi_analyze_line_ex(cells, 40, true, true, &layout));
+    assert(layout.has_bidi);
+    assert_bijection_and_partition(&layout);
+
+    bool saw_rtl = false;
+    int saw_arrow = 0, saw_neq = 0;
+    for (int r = 0; r < layout.run_count; r++) {
+        const BidiRun *run = &layout.runs[r];
+        bidi_shape_run_utf8(cells, &layout, run, buf, sizeof(buf));
+        if (run->is_rtl) {
+            assert(!run->is_ligature && run->needs_shaping);
+            assert(strcmp(buf, "سلام") == 0);
+            saw_rtl = true;
+        } else if (run->is_ligature) {
+            assert(run->needs_shaping);
+            if (strcmp(buf, "->") == 0) {
+                saw_arrow++;
+            } else if (strcmp(buf, "!==") == 0) {
+                saw_neq++;
+            } else {
+                assert(false && "unexpected ligature run");
+            }
+        } else {
+            assert(!run->needs_shaping);
+        }
+    }
+    assert(saw_rtl && saw_arrow == 1 && saw_neq == 1);
+
+    /* HarfBuzz LTR shaping check with DejaVu Sans Mono. */
+    hb_blob_t *blob = hb_blob_create_from_file(DEJAVU_MONO_PATH);
+    assert(blob != NULL && hb_blob_get_length(blob) > 0);
+    hb_face_t *face = hb_face_create(blob, 0);
+    hb_font_t *font = hb_font_create(face);
+    assert(font != NULL);
+
+    BidiHbGlyph g[8];
+    const char *neq = "!==";
+    size_t n = bidi_hb_shape_utf8(font, neq, strlen(neq), false, g, 8);
+    assert(n == 3);
+    for (size_t i = 0; i < n; i++) {
+        assert(g[i].glyph_id != 0);
+        assert(g[i].x_advance > 0);
+        if (i > 0) {
+            assert(g[i].cluster >= g[i - 1].cluster);
+        }
+    }
+
+    hb_font_destroy(font);
+    hb_face_destroy(face);
+    hb_blob_destroy(blob);
+
+    bidi_layout_free(&layout);
+}
+
 int main(void)
 {
     test_fast_path_and_disabled();
@@ -558,6 +771,7 @@ int main(void)
     test_combining_zwnj_and_truncation();
     test_wide_line_heap_scratch_and_reuse();
     test_harfbuzz_persian_shaping();
+    test_programming_ligatures();
     printf("ALL BIDI TESTS PASSED\n");
     return 0;
 }

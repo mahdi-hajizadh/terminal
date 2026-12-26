@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "terminal/graphics.h"
 #include "terminal/screen.h"
 #include "terminal/terminal.h"
 
@@ -18,7 +19,21 @@ typedef struct {
     size_t reply_len;
     char title_buf[1024];
     int title_calls;
+    char clip_buf[8192];
+    size_t clip_len;
+    int clip_calls;
 } TestSink;
+
+static void sink_clip(void *user, const char *utf8_text, size_t len)
+{
+    TestSink *s = user;
+    s->clip_calls++;
+    s->clip_len = len;
+    if (len < sizeof(s->clip_buf)) {
+        memcpy(s->clip_buf, utf8_text, len);
+        s->clip_buf[len] = '\0';
+    }
+}
 
 static void sink_reply(void *user, const uint8_t *data, size_t len)
 {
@@ -49,6 +64,7 @@ static Terminal *make_term(int cols, int rows, int sb, TestSink *sink)
         .scrollback_lines = sb,
         .reply = sink ? sink_reply : NULL,
         .title = sink ? sink_title : NULL,
+        .clipboard_write = sink ? sink_clip : NULL,
         .user = sink,
     };
     Terminal *t = terminal_create(&cfg);
@@ -800,6 +816,149 @@ static void test_v02_protocol_and_modes(void)
     terminal_destroy(t);
 }
 
+static void test_v04_features(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(24, 6, 50, &sink);
+
+    /* 1. Kitty Keyboard Protocol: push/pop/query/set/OR/AND-NOT + alt isolation */
+    CHECK(terminal_kitty_kbd_flags(t) == 0u);
+    feed_str(t, "\x1b[>1u");
+    CHECK(terminal_kitty_kbd_flags(t) == 1u);
+    CHECK(terminal_screen(t)->kitty_kbd_flags == 1u);
+    feed_str(t, "\x1b[>3u");
+    CHECK(terminal_kitty_kbd_flags(t) == 3u);
+    feed_str(t, "\x1b[=4;2u"); /* OR 4 -> 7 */
+    CHECK(terminal_kitty_kbd_flags(t) == 7u);
+    feed_str(t, "\x1b[=1;3u"); /* AND-NOT 1 -> 6 */
+    CHECK(terminal_kitty_kbd_flags(t) == 6u);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b[?u");
+    CHECK(strcmp(sink.reply_buf, "\x1b[?6u") == 0);
+    /* Alt screen has independent stack */
+    feed_str(t, "\x1b[?1049h");
+    CHECK(terminal_kitty_kbd_flags(t) == 0u);
+    feed_str(t, "\x1b[>9u");
+    CHECK(terminal_kitty_kbd_flags(t) == 9u);
+    feed_str(t, "\x1b[?1049l");
+    CHECK(terminal_kitty_kbd_flags(t) == 6u);
+    feed_str(t, "\x1b[<1u");
+    CHECK(terminal_kitty_kbd_flags(t) == 1u);
+    /* Stack overflow drops oldest entry */
+    for (int i = 10; i < 20; i++) {
+        char seq[32];
+        snprintf(seq, sizeof(seq), "\x1b[>%du", i);
+        feed_str(t, seq);
+    }
+    CHECK(terminal_kitty_kbd_flags(t) == 19u);
+    /* DECSTR clears active screen kbd stack */
+    feed_str(t, "\x1b[!p");
+    CHECK(terminal_kitty_kbd_flags(t) == 0u);
+
+    /* 2. Undercurl & colored underlines (SGR 4:0..5, 58, 59) */
+    feed_str(t, "\x1b[2J\x1b[1;1H\x1b[4:3;58;2;255;0;128mA\x1b[4:2;58:5:42mB\x1b[4:0;59mC\x1b[4:5;58:2::1:2:3mD\x1b[24mE");
+    CHECK(cell_at(t, 0, 0)->underline_style == TERM_ULINE_CURLY);
+    CHECK(cell_at(t, 0, 0)->underline_color == TERM_COLOR_PACK_RGB(255, 0, 128));
+    CHECK((cell_at(t, 0, 0)->attributes & TERM_ATTR_UNDERLINE) != 0);
+    CHECK(cell_at(t, 0, 1)->underline_style == TERM_ULINE_DOUBLE);
+    CHECK(cell_at(t, 0, 1)->underline_color == TERM_COLOR_PACK_INDEX(42));
+    CHECK(cell_at(t, 0, 2)->underline_style == TERM_ULINE_NONE);
+    CHECK(cell_at(t, 0, 2)->underline_color == TERM_COLOR_DEFAULT);
+    CHECK((cell_at(t, 0, 2)->attributes & TERM_ATTR_UNDERLINE) == 0);
+    CHECK(cell_at(t, 0, 3)->underline_style == TERM_ULINE_DASHED);
+    CHECK(cell_at(t, 0, 3)->underline_color == TERM_COLOR_PACK_RGB(1, 2, 3));
+    CHECK(cell_at(t, 0, 4)->underline_style == TERM_ULINE_NONE);
+
+    /* 3. OSC 8 Hyperlinks (allowlist, dedup, control strip, DECSC/DECRC) */
+    feed_str(t, "\x1b[0m\x1b[2;1H\x1b]8;;https://example.com\x07link1\x1b]8;;\x07");
+    uint16_t hid = cell_at(t, 1, 0)->hyperlink_id;
+    CHECK(hid != 0);
+    CHECK(strcmp(terminal_hyperlink_uri(t, hid), "https://example.com") == 0);
+    CHECK(cell_at(t, 1, 5)->hyperlink_id == 0);
+    /* Dedup */
+    feed_str(t, "\x1b]8;;https://example.com\x07link2\x1b]8;;\x07");
+    CHECK(cell_at(t, 1, 5)->hyperlink_id == hid);
+    /* Reject disallowed scheme */
+    feed_str(t, "\x1b]8;;javascript:alert(1)\x07" "bad\x1b]8;;\x07");
+    CHECK(cell_at(t, 1, 10)->hyperlink_id == 0);
+    /* Valid mailto and file schemes */
+    feed_str(t, "\x1b]8;;mailto:a@b.com\x07m\x1b]8;;file:///tmp/x\x07" "f\x1b]8;;\x07");
+    CHECK(cell_at(t, 1, 13)->hyperlink_id != 0);
+    CHECK(cell_at(t, 1, 14)->hyperlink_id != 0);
+    CHECK(terminal_hyperlink_uri(t, 9999) == NULL);
+
+    /* 4. OSC 10/11/12 dynamic color queries */
+    terminal_set_default_colors(t, 0x112233u, 0x445566u, 0xABCDEFu);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b]10;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]10;rgb:1111/2222/3333\x1b\\") == 0);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b]11;?\x1b\\");
+    CHECK(strcmp(sink.reply_buf, "\x1b]11;rgb:4444/5555/6666\x1b\\") == 0);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b]12;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]12;rgb:abab/cdcd/efef\x1b\\") == 0);
+
+    /* 5. OSC 52 clipboard write (valid, whitespace, read ignored, malformed rejected) */
+    sink.clip_calls = 0;
+    feed_str(t, "\x1b]52;c;?\x07"); /* read query ignored */
+    CHECK(sink.clip_calls == 0);
+    feed_str(t, "\x1b]52;c;not!valid\x07"); /* malformed rejected */
+    CHECK(sink.clip_calls == 0);
+    feed_str(t, "\x1b]52;c;SGVs bG8=\x07"); /* "Hello" with whitespace */
+    CHECK(sink.clip_calls == 1);
+    CHECK(sink.clip_len == 5u && strcmp(sink.clip_buf, "Hello") == 0);
+    feed_str(t, "\x1b]52;c;\x07"); /* empty clears */
+    CHECK(sink.clip_calls == 2 && sink.clip_len == 0u);
+
+    /* 6. OSC 133 shell integration & prompt jumping */
+    feed_str(t, "\x1b[2J\x1b[3J\x1b[1;1H");
+    feed_str(t, "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n");
+    feed_str(t, "\x1b]133;C\x07");
+    CHECK(terminal_command_running(t) == true);
+    feed_str(t, "file1.txt\r\nfile2.txt\r\n");
+    feed_str(t, "\x1b]133;D;42\x07");
+    CHECK(terminal_command_running(t) == false);
+    CHECK(terminal_last_exit_code(t) == 42);
+    feed_str(t, "\x1b]133;A\x07$ \x1b]133;B\x07" "echo Hi\r\n");
+    feed_str(t, "\x1b]133;C\x07Hi\r\n\x1b]133;D;0\x07");
+    int p1 = terminal_find_prompt_row(t, 100, -1);
+    CHECK(p1 >= 0);
+    int p0 = terminal_find_prompt_row(t, p1, -1);
+    CHECK(p0 == 0);
+    CHECK(terminal_find_prompt_row(t, p0, -1) == -1);
+    CHECK(terminal_find_prompt_row(t, p0, 1) == p1);
+
+    /* 7. Scrollback search (case-sensitive & insensitive, wide char, cap) */
+    TerminalSearchMatch matches[8];
+    size_t n = terminal_search(t, "file", true, matches, 8);
+    CHECK(n == 2u);
+    CHECK(matches[0].col == 0 && matches[0].len == 4);
+    n = terminal_search(t, "FILE", false, matches, 8);
+    CHECK(n == 2u);
+    n = terminal_search(t, "FILE", true, matches, 8);
+    CHECK(n == 0u);
+    n = terminal_search(t, "file", true, matches, 1);
+    CHECK(n == 2u); /* returns total count */
+    CHECK(terminal_search(t, "", true, matches, 8) == 0u);
+
+    /* 8. Kitty Graphics APC wiring (query + RGB transmit/display + RIS reset) */
+    const TerminalGraphics *g = terminal_graphics(t);
+    CHECK(g != NULL);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b_Gi=7,a=q,s=1,v=1,f=24;////\x1b\\");
+    CHECK(strstr(sink.reply_buf, "Gi=7;OK") != NULL);
+    feed_str(t, "\x1b_Gi=7,a=T,s=1,v=1,f=24,C=1;////\x1b\\");
+    CHECK(gfx_placement_count(g) == 1u);
+    CHECK(gfx_find_image(g, 7u) != NULL);
+    feed_str(t, "\x1b" "c"); /* RIS resets graphics & hyperlinks */
+    CHECK(gfx_placement_count(g) == 0u);
+    CHECK(gfx_find_image(g, 7u) == NULL);
+    CHECK(terminal_hyperlink_uri(t, hid) == NULL);
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -814,6 +973,7 @@ int main(void)
     test_scrollback_ring_and_resize();
     test_split_byte_determinism();
     test_v02_protocol_and_modes();
+    test_v04_features();
 
     printf("test_screen: all tests passed\n");
     return 0;

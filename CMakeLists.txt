@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(terminal VERSION 0.3.0 LANGUAGES C ASM_NASM)
+project(terminal VERSION 0.4.0 LANGUAGES C ASM_NASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,6 +12,7 @@ option(TERMINAL_BUILD_APP "Build the SDL3 graphical terminal executable" ON)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BIDI_PKG REQUIRED IMPORTED_TARGET harfbuzz fribidi)
+pkg_check_modules(GFX_PKG REQUIRED IMPORTED_TARGET libpng zlib)
 
 add_library(termasm OBJECT
     src/assembly/syscall.asm
@@ -24,10 +25,11 @@ add_library(termcore STATIC
     src/terminal/parser.c
     src/terminal/screen.c
     src/terminal/bidi.c
+    src/terminal/graphics.c
     src/terminal/terminal.c
 )
 target_include_directories(termcore PUBLIC include)
-target_link_libraries(termcore PUBLIC PkgConfig::BIDI_PKG)
+target_link_libraries(termcore PUBLIC PkgConfig::BIDI_PKG PkgConfig::GFX_PKG)
 target_compile_definitions(termcore PUBLIC
     $<$<COMPILE_LANGUAGE:C>:_GNU_SOURCE>)
 target_compile_options(termcore PUBLIC
@@ -84,6 +86,10 @@ else()
     target_link_libraries(test_bidi PRIVATE termcore)
     add_test(NAME bidi COMMAND test_bidi)
 
+    add_executable(test_graphics tests/test_graphics.c)
+    target_link_libraries(test_graphics PRIVATE termcore)
+    add_test(NAME graphics COMMAND test_graphics)
+
     add_executable(test_config tests/test_config.c src/frontend/config.c)
     target_include_directories(test_config PRIVATE include)
     target_compile_definitions(test_config PRIVATE _GNU_SOURCE)
@@ -116,12 +122,24 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
         set(TERMINAL_SDL_TARGETS PkgConfig::SDL3_PKG)
     endif()
 
+    add_executable(test_sprites tests/test_sprites.c src/frontend/sprites.c)
+    target_include_directories(test_sprites PRIVATE include)
+    target_compile_definitions(test_sprites PRIVATE _GNU_SOURCE)
+    target_compile_options(test_sprites PRIVATE -Wall -Wextra -Wpedantic)
+    if(TERMINAL_SANITIZE)
+        target_compile_options(test_sprites PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_sprites PRIVATE -fsanitize=address,undefined)
+    endif()
+    target_link_libraries(test_sprites PRIVATE ${TERMINAL_SDL_TARGETS} m)
+    add_test(NAME sprites COMMAND test_sprites)
+
     add_executable(terminal
         src/main.c
         src/frontend/config.c
         src/frontend/layout.c
         src/frontend/window.c
         src/frontend/font.c
+        src/frontend/sprites.c
         src/frontend/renderer.c
         src/frontend/input.c
     )
@@ -146,5 +164,8 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
     )
     install(FILES assets/io.github.mahdi_hajizadh.Terminal.svg
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps
+    )
+    install(FILES assets/shell-integration/bash.sh
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/terminal/shell-integration
     )
 endif()

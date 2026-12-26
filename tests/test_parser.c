@@ -21,7 +21,8 @@ typedef enum {
     EV_OSC,
     EV_DCS_HOOK,
     EV_DCS_PUT,
-    EV_DCS_UNHOOK
+    EV_DCS_UNHOOK,
+    EV_APC
 } EventKind;
 
 typedef struct {
@@ -128,6 +129,18 @@ static void cb_dcs_unhook(void *user)
     (void)log_push((EventLog *)user, EV_DCS_UNHOOK);
 }
 
+static void cb_apc(void *user, const uint8_t *data, size_t len, bool truncated)
+{
+    Event *e = log_push((EventLog *)user, EV_APC);
+    e->osc_len = len;
+    e->osc_truncated = truncated;
+    if (len > 0u) {
+        e->osc_data = malloc(len);
+        CHECK(e->osc_data != NULL);
+        memcpy(e->osc_data, data, len);
+    }
+}
+
 static const TerminalParserCallbacks TEST_CBS = {
     .print = cb_print,
     .execute = cb_execute,
@@ -137,6 +150,7 @@ static const TerminalParserCallbacks TEST_CBS = {
     .dcs_hook = cb_dcs_hook,
     .dcs_put = cb_dcs_put,
     .dcs_unhook = cb_dcs_unhook,
+    .apc_dispatch = cb_apc,
 };
 
 static bool csi_equal(const TerminalCsi *a, const TerminalCsi *b)
@@ -195,6 +209,7 @@ static void assert_logs_equal(const EventLog *a, const EventLog *b)
             CHECK(csi_equal(&ea->csi, &eb->csi));
             break;
         case EV_OSC:
+        case EV_APC:
             CHECK(ea->osc_len == eb->osc_len);
             CHECK(ea->osc_truncated == eb->osc_truncated);
             if (ea->osc_len > 0u) {
@@ -214,6 +229,7 @@ static void run_split_checks(const uint8_t *data, size_t len, EventLog *whole_ou
     log_init(&whole);
     terminal_parser_init(&p, &TEST_CBS, &whole);
     terminal_parser_feed(&p, data, len);
+    terminal_parser_destroy(&p);
 
     /* 1 byte at a time */
     EventLog one;
@@ -222,6 +238,7 @@ static void run_split_checks(const uint8_t *data, size_t len, EventLog *whole_ou
     for (size_t i = 0u; i < len; i++) {
         terminal_parser_feed(&p, data + i, 1u);
     }
+    terminal_parser_destroy(&p);
     assert_logs_equal(&whole, &one);
     log_free(&one);
 
@@ -232,6 +249,7 @@ static void run_split_checks(const uint8_t *data, size_t len, EventLog *whole_ou
         terminal_parser_init(&p, &TEST_CBS, &two);
         terminal_parser_feed(&p, data, split);
         terminal_parser_feed(&p, data + split, len - split);
+        terminal_parser_destroy(&p);
         assert_logs_equal(&whole, &two);
         log_free(&two);
     }
@@ -379,7 +397,9 @@ static void test_c1_disabled_in_every_state(void)
     terminal_parser_feed(&p, c1_all, sizeof(c1_all));
     CHECK(terminal_parser_state(&p) == TERM_STATE_SOS_PM_APC_STRING);
     terminal_parser_feed(&p, (const uint8_t *)"\x1b\\OK", 4u);
-    CHECK(log.count == 2u && log.items[0].cp == 'O' && log.items[1].cp == 'K');
+    CHECK(log.count == 3u && log.items[0].kind == EV_APC &&
+          log.items[1].cp == 'O' && log.items[2].cp == 'K');
+    terminal_parser_destroy(&p);
     log_free(&log);
 }
 
@@ -562,7 +582,12 @@ static void test_oversized_strings_and_bel_rules(void)
             }
             CHECK(puts == TERM_PARSER_MAX_STRING_LEN);
             CHECK(log.items[log.count - 3u].kind == EV_DCS_UNHOOK);
+        } else if (prefixes[pi] == '_') {
+            CHECK(log.items[0].kind == EV_APC);
+            CHECK(!log.items[0].osc_truncated);
+            CHECK(log.items[0].osc_len == TERM_PARSER_MAX_STRING_LEN + 100u);
         }
+        terminal_parser_destroy(&p);
         CHECK(log.items[log.count - 2u].kind == EV_PRINT &&
               log.items[log.count - 2u].cp == 'O');
         CHECK(log.items[log.count - 1u].kind == EV_PRINT &&
@@ -715,6 +740,41 @@ static void test_v02_sequences(void)
     log_free(&log);
 }
 
+static void test_v04_apc_and_large_osc52(void)
+{
+    EventLog log;
+    const uint8_t apc[] = "\x1b_Gi=1,a=q,f=32;AAAA\x1b\\";
+    run_split_checks(apc, sizeof(apc) - 1u, &log);
+    CHECK(log.count == 1u);
+    CHECK(log.items[0].kind == EV_APC);
+    CHECK(!log.items[0].osc_truncated);
+    CHECK(log.items[0].osc_len == 18u);
+    CHECK(memcmp(log.items[0].osc_data, "Gi=1,a=q,f=32;AAAA", 18u) == 0);
+    log_free(&log);
+
+    /* OSC 52 spilling past 4096 bytes into dynamic buffer */
+    size_t b64_len = 6000u;
+    size_t total = 7u + b64_len + 1u;
+    uint8_t *buf = malloc(total);
+    CHECK(buf != NULL);
+    memcpy(buf, "\x1b]52;c;", 7u);
+    memset(buf + 7u, 'A', b64_len);
+    buf[7u + b64_len] = 0x07u;
+
+    TerminalParser p;
+    log_init(&log);
+    terminal_parser_init(&p, &TEST_CBS, &log);
+    terminal_parser_feed(&p, buf, total);
+    terminal_parser_destroy(&p);
+    CHECK(log.count == 1u);
+    CHECK(log.items[0].kind == EV_OSC);
+    CHECK(!log.items[0].osc_truncated);
+    CHECK(log.items[0].osc_len == 5u + b64_len);
+    CHECK(memcmp(log.items[0].osc_data, "52;c;", 5u) == 0);
+    log_free(&log);
+    free(buf);
+}
+
 int main(void)
 {
     test_ascii_hot_path_and_utf8_ground();
@@ -725,6 +785,7 @@ int main(void)
     test_oversized_strings_and_bel_rules();
     test_osc_edge_cases_and_null_callbacks();
     test_v02_sequences();
+    test_v04_apc_and_large_osc52();
     printf("test_parser: all tests passed\n");
     return 0;
 }

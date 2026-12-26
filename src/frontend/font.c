@@ -52,23 +52,19 @@ static const FontCandidate kArabicCandidates[] = {
 };
 
 static const FontCandidate kFallbackCandidates[] = {
-    /* Arabic / Persian */
     { "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
       "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
       NULL, NULL },
     { "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
       "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
       NULL, NULL },
-    /* Broad Latin / Greek / Cyrillic / box-drawing / arrows / math */
     { "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
       "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf" },
-    /* CJK */
     { "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
       "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
       NULL, NULL },
-    /* Symbols / box-drawing fallback */
     { "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", NULL, NULL, NULL },
     { "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf", NULL, NULL, NULL },
 };
@@ -106,7 +102,7 @@ static size_t encode_utf8(uint32_t cp, char out[4])
 }
 
 /* --------------------------------------------------------------------------
- * Per-cell glyph LRU cache
+ * Single 2048x2048 shelf-packed GPU glyph atlas
  * -------------------------------------------------------------------------- */
 
 static uint32_t hash_key(const TermGlyphKey *k)
@@ -128,61 +124,88 @@ static bool keys_equal(const TermGlyphKey *a, const TermGlyphKey *b)
            a->width == b->width;
 }
 
-static void lru_remove(TermFont *font, TermGlyphEntry *e)
+static bool ensure_atlas(TermFont *font)
 {
-    if (e->lru_prev) {
-        e->lru_prev->lru_next = e->lru_next;
-    } else if (font->lru_head == e) {
-        font->lru_head = e->lru_next;
+    if (font->atlas) {
+        return true;
     }
-    if (e->lru_next) {
-        e->lru_next->lru_prev = e->lru_prev;
-    } else if (font->lru_tail == e) {
-        font->lru_tail = e->lru_prev;
+    if (!font->renderer) {
+        return false;
     }
-    e->lru_prev = NULL;
-    e->lru_next = NULL;
+    SDL_Texture *tex = SDL_CreateTexture(font->renderer,
+                                         SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_STREAMING,
+                                         TERM_ATLAS_SIZE,
+                                         TERM_ATLAS_SIZE);
+    if (!tex) {
+        return false;
+    }
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    font->atlas = tex;
+    font->atlas_w = TERM_ATLAS_SIZE;
+    font->atlas_h = TERM_ATLAS_SIZE;
+    font->atlas_cursor_x = TERM_ATLAS_PAD;
+    font->atlas_cursor_y = TERM_ATLAS_PAD;
+    font->atlas_shelf_h = 0;
+    return true;
 }
 
-static void lru_push_front(TermFont *font, TermGlyphEntry *e)
+static void clear_glyph_table(TermFont *font)
 {
-    e->lru_prev = NULL;
-    e->lru_next = font->lru_head;
-    if (font->lru_head) {
-        font->lru_head->lru_prev = e;
-    } else {
-        font->lru_tail = e;
+    for (size_t i = 0; i < TERM_GLYPH_CACHE_BUCKETS; i++) {
+        TermGlyphEntry *e = font->buckets[i];
+        while (e) {
+            TermGlyphEntry *next = e->hash_next;
+            free(e);
+            e = next;
+        }
+        font->buckets[i] = NULL;
     }
-    font->lru_head = e;
+    font->cache_count = 0;
+    font->atlas_cursor_x = TERM_ATLAS_PAD;
+    font->atlas_cursor_y = TERM_ATLAS_PAD;
+    font->atlas_shelf_h = 0;
 }
 
-static void evict_tail(TermFont *font)
+void font_reset_atlas(TermFont *font)
 {
-    TermGlyphEntry *victim = font->lru_tail;
-    if (!victim) {
+    if (!font) {
         return;
     }
-    lru_remove(font, victim);
+    clear_glyph_table(font);
+    font->atlas_gen++;
+}
 
-    uint32_t idx = hash_key(&victim->key) & (TERM_GLYPH_CACHE_BUCKETS - 1u);
-    TermGlyphEntry **pp = &font->buckets[idx];
-    while (*pp) {
-        if (*pp == victim) {
-            *pp = victim->hash_next;
-            break;
-        }
-        pp = &(*pp)->hash_next;
+static bool atlas_alloc(TermFont *font, int w, int h, int *out_x, int *out_y)
+{
+    if (!ensure_atlas(font)) {
+        return false;
     }
-
-    if (victim->texture) {
-        SDL_DestroyTexture(victim->texture);
+    if (w <= 0 || h <= 0 ||
+        w + 2 * TERM_ATLAS_PAD > font->atlas_w ||
+        h + 2 * TERM_ATLAS_PAD > font->atlas_h) {
+        return false;
     }
-    free(victim);
-    font->cache_count--;
+    if (font->atlas_cursor_x + w + TERM_ATLAS_PAD > font->atlas_w) {
+        font->atlas_cursor_x = TERM_ATLAS_PAD;
+        font->atlas_cursor_y += font->atlas_shelf_h + TERM_ATLAS_PAD;
+        font->atlas_shelf_h = 0;
+    }
+    if (font->atlas_cursor_y + h + TERM_ATLAS_PAD > font->atlas_h) {
+        /* Atlas full: flush and start fresh. */
+        font_reset_atlas(font);
+    }
+    *out_x = font->atlas_cursor_x;
+    *out_y = font->atlas_cursor_y;
+    font->atlas_cursor_x += w + TERM_ATLAS_PAD;
+    if (h > font->atlas_shelf_h) {
+        font->atlas_shelf_h = h;
+    }
+    return true;
 }
 
 /* --------------------------------------------------------------------------
- * Shaped BiDi/RTL run LRU cache
+ * Shaped BiDi/RTL & LTR ligature run LRU cache
  * -------------------------------------------------------------------------- */
 
 static uint64_t hash_run(const char *utf8, size_t len, uint8_t style, uint8_t is_rtl)
@@ -255,22 +278,7 @@ void font_clear_cache(TermFont *font)
     if (!font) {
         return;
     }
-    for (size_t i = 0; i < TERM_GLYPH_CACHE_BUCKETS; i++) {
-        TermGlyphEntry *e = font->buckets[i];
-        while (e) {
-            TermGlyphEntry *next = e->hash_next;
-            if (e->texture) {
-                SDL_DestroyTexture(e->texture);
-            }
-            free(e);
-            e = next;
-        }
-        font->buckets[i] = NULL;
-    }
-    font->lru_head = NULL;
-    font->lru_tail = NULL;
-    font->cache_count = 0;
-
+    clear_glyph_table(font);
     for (size_t i = 0; i < TERM_RUN_CACHE_BUCKETS; i++) {
         TermRunEntry *e = font->run_buckets[i];
         while (e) {
@@ -312,30 +320,12 @@ static void close_fonts(TermFont *font)
     close_fallback_list(font->arabic_reg, font->arabic_fallbacks_reg, &font->arabic_fb_count_reg);
     close_fallback_list(font->arabic_bold, font->arabic_fallbacks_bold, &font->arabic_fb_count_bold);
 
-    if (font->arabic_bold) {
-        TTF_CloseFont(font->arabic_bold);
-        font->arabic_bold = NULL;
-    }
-    if (font->arabic_reg) {
-        TTF_CloseFont(font->arabic_reg);
-        font->arabic_reg = NULL;
-    }
-    if (font->bold_italic) {
-        TTF_CloseFont(font->bold_italic);
-        font->bold_italic = NULL;
-    }
-    if (font->italic) {
-        TTF_CloseFont(font->italic);
-        font->italic = NULL;
-    }
-    if (font->bold) {
-        TTF_CloseFont(font->bold);
-        font->bold = NULL;
-    }
-    if (font->regular) {
-        TTF_CloseFont(font->regular);
-        font->regular = NULL;
-    }
+    if (font->arabic_bold) { TTF_CloseFont(font->arabic_bold); font->arabic_bold = NULL; }
+    if (font->arabic_reg)  { TTF_CloseFont(font->arabic_reg);  font->arabic_reg = NULL; }
+    if (font->bold_italic) { TTF_CloseFont(font->bold_italic); font->bold_italic = NULL; }
+    if (font->italic)      { TTF_CloseFont(font->italic);      font->italic = NULL; }
+    if (font->bold)        { TTF_CloseFont(font->bold);        font->bold = NULL; }
+    if (font->regular)     { TTF_CloseFont(font->regular);     font->regular = NULL; }
 }
 
 static void attach_fallbacks(TTF_Font *face,
@@ -449,12 +439,8 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
         display_scale = 1.0f;
     }
     float scaled = font->base_pt_size * display_scale;
-    if (scaled < 6.0f) {
-        scaled = 6.0f;
-    }
-    if (scaled > 96.0f) {
-        scaled = 96.0f;
-    }
+    if (scaled < 6.0f) scaled = 6.0f;
+    if (scaled > 96.0f) scaled = 96.0f;
     int px_pt = (int)lroundf(scaled);
 
     close_fonts(font);
@@ -515,7 +501,6 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
                      sizeof(font->fallbacks_bold_italic) / sizeof(font->fallbacks_bold_italic[0]),
                      px_pt, TERM_FONT_STYLE_BOLD | TERM_FONT_STYLE_ITALIC);
 
-    /* Dedicated Arabic/Persian primary fonts for crisp HarfBuzz RTL shaping */
     for (size_t i = 0; i < sizeof(kArabicCandidates) / sizeof(kArabicCandidates[0]); i++) {
         const FontCandidate *ac = &kArabicCandidates[i];
         if (file_readable(ac->regular)) {
@@ -559,19 +544,12 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
         snprintf(font->configured_path, sizeof(font->configured_path), "%s", font_path_override);
         if (file_readable(font_path_override)) {
             snprintf(font->primary_path, sizeof(font->primary_path), "%s", font_path_override);
-            /* Match known companion bold/italic files if overriding with a standard family */
             for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
                 const FontCandidate *cand = &kPrimaryCandidates[i];
                 if (strcmp(font_path_override, cand->regular) == 0) {
-                    if (file_readable(cand->bold)) {
-                        snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
-                    }
-                    if (file_readable(cand->italic)) {
-                        snprintf(font->italic_path, sizeof(font->italic_path), "%s", cand->italic);
-                    }
-                    if (file_readable(cand->bold_italic)) {
-                        snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", cand->bold_italic);
-                    }
+                    if (file_readable(cand->bold)) snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
+                    if (file_readable(cand->italic)) snprintf(font->italic_path, sizeof(font->italic_path), "%s", cand->italic);
+                    if (file_readable(cand->bold_italic)) snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", cand->bold_italic);
                     break;
                 }
             }
@@ -585,15 +563,9 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
         const FontCandidate *cand = &kPrimaryCandidates[i];
         if (file_readable(cand->regular)) {
             snprintf(font->primary_path, sizeof(font->primary_path), "%s", cand->regular);
-            if (file_readable(cand->bold)) {
-                snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
-            }
-            if (file_readable(cand->italic)) {
-                snprintf(font->italic_path, sizeof(font->italic_path), "%s", cand->italic);
-            }
-            if (file_readable(cand->bold_italic)) {
-                snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", cand->bold_italic);
-            }
+            if (file_readable(cand->bold)) snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
+            if (file_readable(cand->italic)) snprintf(font->italic_path, sizeof(font->italic_path), "%s", cand->italic);
+            if (file_readable(cand->bold_italic)) snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", cand->bold_italic);
             return;
         }
     }
@@ -629,12 +601,8 @@ bool font_set_scale(TermFont *font, float display_scale)
         display_scale = 1.0f;
     }
     int new_px = (int)lroundf(font->base_pt_size * display_scale);
-    if (new_px < 6) {
-        new_px = 6;
-    }
-    if (new_px > 96) {
-        new_px = 96;
-    }
+    if (new_px < 6) new_px = 6;
+    if (new_px > 96) new_px = 96;
     if (new_px == font->pixel_pt_size && fabsf(display_scale - font->display_scale) < 0.01f) {
         return false;
     }
@@ -648,12 +616,8 @@ bool font_set_base_size(TermFont *font, float base_pt)
     if (!font || !font->primary_path[0]) {
         return false;
     }
-    if (base_pt < TERM_CFG_MIN_FONT_SIZE) {
-        base_pt = TERM_CFG_MIN_FONT_SIZE;
-    }
-    if (base_pt > TERM_CFG_MAX_FONT_SIZE) {
-        base_pt = TERM_CFG_MAX_FONT_SIZE;
-    }
+    if (base_pt < TERM_CFG_MIN_FONT_SIZE) base_pt = TERM_CFG_MIN_FONT_SIZE;
+    if (base_pt > TERM_CFG_MAX_FONT_SIZE) base_pt = TERM_CFG_MAX_FONT_SIZE;
     if (fabsf(base_pt - font->base_pt_size) < 0.05f) {
         return false;
     }
@@ -697,7 +661,6 @@ bool font_reload(TermFont *font, const char *font_path_override, float base_pt, 
         return true;
     }
 
-    /* Try auto-discovered monospace fallback if override failed to open. */
     if (ov[0] != '\0') {
         fprintf(stderr, "terminal: font_reload failed for '%s', falling back to auto-discovery\n", ov);
         resolve_font_paths(font, NULL);
@@ -706,7 +669,6 @@ bool font_reload(TermFont *font, const char *font_path_override, float base_pt, 
         }
     }
 
-    /* Last resort: restore previous working font state. */
     memcpy(font->configured_path, old_cfg, sizeof(old_cfg));
     memcpy(font->primary_path, old_pri, sizeof(old_pri));
     memcpy(font->bold_path, old_bld, sizeof(old_bld));
@@ -725,6 +687,10 @@ void font_destroy(TermFont *font)
         return;
     }
     font_clear_cache(font);
+    if (font->atlas) {
+        SDL_DestroyTexture(font->atlas);
+        font->atlas = NULL;
+    }
     close_fonts(font);
     memset(font, 0, sizeof(*font));
 }
@@ -733,15 +699,9 @@ static TTF_Font *pick_face(const TermFont *font, uint8_t style)
 {
     bool bold = (style & TERM_FONT_STYLE_BOLD) != 0;
     bool italic = (style & TERM_FONT_STYLE_ITALIC) != 0;
-    if (bold && italic && font->bold_italic) {
-        return font->bold_italic;
-    }
-    if (italic && font->italic) {
-        return font->italic;
-    }
-    if (bold && font->bold) {
-        return font->bold;
-    }
+    if (bold && italic && font->bold_italic) return font->bold_italic;
+    if (italic && font->italic) return font->italic;
+    if (bold && font->bold) return font->bold;
     return font->regular;
 }
 
@@ -766,59 +726,72 @@ const TermGlyphEntry *font_get_glyph(TermFont *font,
     TermGlyphEntry *e = font->buckets[idx];
     while (e) {
         if (keys_equal(&e->key, &key)) {
-            if (font->lru_head != e) {
-                lru_remove(font, e);
-                lru_push_front(font, e);
-            }
             return e;
         }
         e = e->hash_next;
     }
 
     if (font->cache_count >= TERM_GLYPH_CACHE_CAP) {
-        evict_tail(font);
+        font_reset_atlas(font);
     }
-
-    e = calloc(1, sizeof(*e));
-    if (!e) {
-        return NULL;
-    }
-    e->key = key;
 
     char utf8[16];
     size_t len = encode_utf8(key.codepoint, utf8);
-    if (key.combining[0] != 0) {
-        len += encode_utf8(key.combining[0], utf8 + len);
-    }
-    if (key.combining[1] != 0) {
-        len += encode_utf8(key.combining[1], utf8 + len);
-    }
+    if (key.combining[0] != 0) len += encode_utf8(key.combining[0], utf8 + len);
+    if (key.combining[1] != 0) len += encode_utf8(key.combining[1], utf8 + len);
     utf8[len] = '\0';
 
     TTF_Font *face = pick_face(font, key.style);
     SDL_Color white = { 255, 255, 255, 255 };
     SDL_Surface *surf = TTF_RenderText_Blended(face, utf8, len, white);
+
+    int ax = 0, ay = 0;
+    int gw = 0, gh = 0;
+    bool uploaded = false;
     if (surf && surf->w > 0 && surf->h > 0) {
-        SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
-        if (tex) {
-            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-            e->texture = tex;
-            e->tex_w = surf->w;
-            e->tex_h = surf->h;
-            e->empty = false;
-        } else {
-            e->empty = true;
+        SDL_Surface *rgba = surf;
+        if (surf->format != SDL_PIXELFORMAT_RGBA32) {
+            rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
         }
-    } else {
-        e->empty = true;
+        if (rgba && atlas_alloc(font, rgba->w, rgba->h, &ax, &ay)) {
+            SDL_Rect dst = { ax, ay, rgba->w, rgba->h };
+            if (SDL_UpdateTexture(font->atlas, &dst, rgba->pixels, rgba->pitch)) {
+                gw = rgba->w;
+                gh = rgba->h;
+                uploaded = true;
+            }
+        }
+        if (rgba && rgba != surf) {
+            SDL_DestroySurface(rgba);
+        }
     }
     if (surf) {
         SDL_DestroySurface(surf);
     }
 
+    /* Recompute bucket idx in case atlas_alloc flushed the table */
+    idx = hash_key(&key) & (TERM_GLYPH_CACHE_BUCKETS - 1u);
+    e = calloc(1, sizeof(*e));
+    if (!e) {
+        return NULL;
+    }
+    e->key = key;
+    if (uploaded) {
+        float inv_w = 1.0f / (float)font->atlas_w;
+        float inv_h = 1.0f / (float)font->atlas_h;
+        e->u0 = (float)ax * inv_w;
+        e->v0 = (float)ay * inv_h;
+        e->u1 = (float)(ax + gw) * inv_w;
+        e->v1 = (float)(ay + gh) * inv_h;
+        e->tex_w = gw;
+        e->tex_h = gh;
+        e->empty = false;
+    } else {
+        e->empty = true;
+    }
+
     e->hash_next = font->buckets[idx];
     font->buckets[idx] = e;
-    lru_push_front(font, e);
     font->cache_count++;
     return e;
 }

@@ -22,10 +22,26 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
     /* Best-effort vsync (dummy/software renderers may decline). */
     (void)SDL_SetRenderVSync(win->renderer, 1);
 
+    win->cursor_default = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    win->cursor_pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    win->using_pointer_cursor = false;
+
     window_update_metrics(win);
     win->active = true;
     win->focused = true;
     return true;
+}
+
+void window_set_pointer_cursor(TermWindow *win, bool pointer)
+{
+    if (!win || win->using_pointer_cursor == pointer) {
+        return;
+    }
+    SDL_Cursor *target = pointer ? win->cursor_pointer : win->cursor_default;
+    if (target) {
+        (void)SDL_SetCursor(target);
+        win->using_pointer_cursor = pointer;
+    }
 }
 
 void window_update_metrics(TermWindow *win)
@@ -92,18 +108,10 @@ void window_compute_grid_in_rect(SDL_Rect px_rect,
     int cols = (font && font->cell_w > 0) ? (usable_w / font->cell_w) : 80;
     int rows = (font && font->cell_h > 0) ? (usable_h / font->cell_h) : 24;
 
-    if (cols < 2) {
-        cols = 2;
-    }
-    if (rows < 1) {
-        rows = 1;
-    }
-    if (out_cols) {
-        *out_cols = cols;
-    }
-    if (out_rows) {
-        *out_rows = rows;
-    }
+    if (cols < 2) cols = 2;
+    if (rows < 1) rows = 1;
+    if (out_cols) *out_cols = cols;
+    if (out_rows) *out_rows = rows;
 }
 
 void window_pixel_to_cell_in_rect(SDL_Rect px_rect,
@@ -123,25 +131,13 @@ void window_pixel_to_cell_in_rect(SDL_Rect px_rect,
     int col = (font && font->cell_w > 0) ? (int)floorf(lx / (float)font->cell_w) : 0;
     int row = (font && font->cell_h > 0) ? (int)floorf(ly / (float)font->cell_h) : 0;
 
-    if (col < 0) {
-        col = 0;
-    }
-    if (cols > 0 && col >= cols) {
-        col = cols - 1;
-    }
-    if (row < 0) {
-        row = 0;
-    }
-    if (rows > 0 && row >= rows) {
-        row = rows - 1;
-    }
+    if (col < 0) col = 0;
+    if (cols > 0 && col >= cols) col = cols - 1;
+    if (row < 0) row = 0;
+    if (rows > 0 && row >= rows) row = rows - 1;
 
-    if (out_row) {
-        *out_row = row;
-    }
-    if (out_col) {
-        *out_col = col;
-    }
+    if (out_row) *out_row = row;
+    if (out_col) *out_col = col;
 }
 
 void window_set_title(TermWindow *win, const char *utf8_title)
@@ -157,6 +153,14 @@ void window_destroy(TermWindow *win)
 {
     if (!win) {
         return;
+    }
+    if (win->cursor_default) {
+        SDL_DestroyCursor(win->cursor_default);
+        win->cursor_default = NULL;
+    }
+    if (win->cursor_pointer) {
+        SDL_DestroyCursor(win->cursor_pointer);
+        win->cursor_pointer = NULL;
     }
     if (win->renderer) {
         SDL_DestroyRenderer(win->renderer);

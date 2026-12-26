@@ -1,21 +1,22 @@
 # Architecture
 
-`terminal` (v0.3.0) is a standalone native Linux x86-64 graphical terminal emulator written in C17 with two small NASM assembly modules, using SDL3, SDL3_ttf, FriBidi, and HarfBuzz.
+`terminal` (v0.4.0) is a standalone native Linux x86-64 graphical terminal emulator written in C17 with two small NASM assembly modules, using SDL3, SDL3_ttf, FriBidi, HarfBuzz, libpng, and zlib.
 
 ## Core Principles
 
-1. **Engine isolation:** `termcore` (assembly + UTF-8 + parser + screen + reflow + BiDi/shaping + terminal engine) never calls SDL or process/PTY APIs. Every parser, screen, reflow, and BiDi behavior is unit-testable and fuzzable headless.
+1. **Engine isolation:** `termcore` (assembly + UTF-8 + parser + screen + reflow + BiDi/ligatures + Kitty graphics + terminal engine) never calls SDL or process/PTY APIs. Every engine subsystem is unit-testable and fuzzable headless.
 2. **Thread separation:** Only the UI thread touches terminal engines, screen models, workspace trees, and SDL state. Each pane owns a dedicated I/O thread for `poll()`/`eventfd()` transfers on its PTY master fd.
 3. **Non-blocking UI:** The UI thread never blocks on PTY reads or writes, sleeps cleanly via `SDL_WaitEvent` when idle (0% CPU when cursor blink is off), and uses bounded timeouts only for cursor blink or active `?2026` synchronized-output holds.
-4. **Untrusted output:** All PTY bytes, parameters, strings, and titles are bounded and sanitized. Automatic replies (`DSR`, `DA`, `DA2`, `XTVERSION`) use fixed formats and drop safely under backpressure.
+4. **Untrusted output:** All PTY bytes, parameters, strings, URIs, Base64 payloads, PNG/zlib images, and titles are bounded and sanitized. Automatic replies emit fixed formats and drop safely under backpressure.
 
 ## Layering & Libraries
 
 ```text
 +-------------------------------------------------------------------+
 | terminal executable (src/main.c, src/frontend/*.c)                |
-|   config.c, layout.c, window.c, font.c, renderer.c, input.c       |
-|   SDL3 window, multi-tab/split workspace, clipboard, SDL3_ttf     |
+|   config.c, layout.c, window.c, font.c, sprites.c,                |
+|   renderer.c, input.c                                             |
+|   SDL3 window, GPU glyph atlas, multi-tab/split workspace         |
 +------------------------------+------------------------------------+
                                |
           +--------------------+--------------------+
@@ -29,15 +30,18 @@
 |    eventfd + rings)    |             |   src/terminal/parser.c    |
 |                        |             |   src/terminal/screen.c    |
 |                        |             |   src/terminal/bidi.c      |
+|                        |             |   src/terminal/graphics.c  |
 |                        |             |   src/terminal/terminal.c  |
 |                        |             |   + FriBidi + HarfBuzz     |
+|                        |             |   + libpng + zlib          |
 +------------------------+             +----------------------------+
 ```
 
 - `termasm` is a separate `OBJECT` library so NASM never receives C/pkg-config compiler flags (such as `-pthread` from HarfBuzz's `.pc` file or `-fsanitize=...`).
-- `termcore` links `PkgConfig::BIDI_PKG` (`harfbuzz`, `fribidi`) publicly and has zero dependency on SDL3, POSIX threads, or PTY APIs. It is linked directly by `test_asm`, `test_utf8`, `test_parser`, `test_screen`, `test_reflow`, `test_bidi`, `bench_scan`, and `fuzz_terminal`.
+- `termcore` links `PkgConfig::BIDI_PKG` (`harfbuzz`, `fribidi`) and `PkgConfig::GFX_PKG` (`libpng`, `zlib`) publicly and has zero dependency on SDL3, POSIX threads, or PTY APIs. It is linked directly by `test_asm`, `test_utf8`, `test_parser`, `test_screen`, `test_reflow`, `test_bidi`, `test_graphics`, `bench_scan`, and `fuzz_terminal`.
 - `termpty` manages PTY allocation, child `fork`/`execve`, cleanup, and the per-pane background I/O thread. It is linked by `test_pty`, `pty_relay`, and `terminal`.
 - `test_config` compiles `src/frontend/config.c` directly with zero extra libraries.
+- `test_sprites` compiles `src/frontend/sprites.c` with `SDL3` and `m`.
 - `terminal` links `termpty`, `termcore`, `SDL3`, `SDL3_ttf`, `Threads::Threads`, and `m`.
 
 ## Threading & Data Flow
@@ -48,7 +52,8 @@ UI thread (per pane)                        I/O thread (1 per pane)
 | SDL events -> input.c ----|--> outbound -|-> write(master_fd)     |
 | terminal_feed() <---------|--- inbound <-|-- read(master_fd)      |
 |   -> TerminalScreen       |  (256 KiB)   | poll(master, eventfd)  |
-| renderer (dirty, ?2026)   |<- SDL event -|                        |
+|   -> TerminalGraphics     |              |                        |
+| renderer (batched atlas)  |<- SDL event -|                        |
 +---------------------------+              +------------------------+
 ```
 
@@ -56,50 +61,52 @@ UI thread (per pane)                        I/O thread (1 per pane)
 
 - `inbound` and `outbound` are bounded 256 KiB mutex-protected ring buffers (`TERMINAL_IO_INBOUND_CAP`, `TERMINAL_IO_OUTBOUND_CAP`).
 - Master fd is `O_NONBLOCK`. Each I/O thread polls `POLLIN` only while `inbound` has free space and `POLLOUT` only while `outbound` has queued bytes.
-- When `eof_seen || (in_avail == 0 && !have_out)`, `pollfd.fd` for the master is set to `-1` so Linux `POLLHUP`/`POLLERR` (always reported even with `events == 0`) cannot spin the I/O thread while `inbound` is full.
-- `event_pending` (guarded by the `inbound` mutex) coalesces wakeups: the I/O thread invokes `wake_ui_cb` (`SDL_PushEvent`) only on the `false -> true` transition.
-- `io_thread_drain_inbound()` copies up to 64 KiB into a UI-local buffer, clears `event_pending` only if `inbound` is empty (otherwise signals `more_available = true`), wakes `eventfd` if `inbound` transitioned from full to non-full, and releases the mutex **before** calling `terminal_feed()`.
-- `outbound` writes never block the UI: large pastes drain incrementally via per-pane `TermPasteQueue`, and automatic replies pass `drop_if_full = true` (all-or-nothing drop + rate limit).
+- When `eof_seen || (in_avail == 0 && !have_out)`, `pollfd.fd` for the master is set to `-1` so Linux `POLLHUP`/`POLLERR` cannot spin the I/O thread while `inbound` is full.
+- `event_pending` coalesces wakeups: the I/O thread invokes `wake_ui_cb` (`SDL_PushEvent`) only on `false -> true`.
+- `io_thread_drain_inbound()` copies up to 64 KiB into a UI-local buffer, clears `event_pending` only if `inbound` is empty, wakes `eventfd` when transitioning from full to non-full, and releases the mutex **before** calling `terminal_feed()`.
+- `outbound` writes never block the UI: large pastes drain incrementally via per-pane `TermPasteQueue`, and automatic replies pass `drop_if_full = true`.
 
 ## Process & PTY Lifecycle
 
-1. `main()` loads `TerminalAppConfig` via `config_load_default()`, calls `setlocale(LC_CTYPE, "")` (for `wcwidth()`), ignores `SIGPIPE`, and spawns the initial PTY **before `SDL_Init`** so `fork()` happens while single-threaded with no GUI/GPU/audio descriptors open.
-2. Parent creates master via `posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)`, `grantpt`, `unlockpt`, `ptsname_r`, sets `O_NONBLOCK`, configures initial `TIOCSWINSZ`, prepares `argv` (configured `shell` or `/bin/bash`) and `envp` preserving locale with `TERM=xterm-256color` and `COLORTERM=truecolor`, and opens a `pipe2(O_CLOEXEC)` error pipe.
-3. Child calls only async-signal-safe functions: `setsid`, opens slave (`O_RDWR`), `TIOCSCTTY`, `dup2` to 0/1/2 (closes `slave_fd` only if `> 2`), `close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)`, restores default signal handlers (explicitly resetting `SIGPIPE` to `SIG_DFL`) and clears the signal mask, `chdir(HOME)` when set (falling back to cwd on failure), and `execve(...)`. Failures write `errno` to the error pipe and `_exit(127)`.
+1. `main()` loads `TerminalAppConfig` via `config_load_default()`, calls `setlocale(LC_CTYPE, "")`, ignores `SIGPIPE`, and spawns the initial PTY **before `SDL_Init`** so `fork()` happens while single-threaded.
+2. Parent creates master via `posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)`, `grantpt`, `unlockpt`, `ptsname_r`, sets `O_NONBLOCK`, configures `TIOCSWINSZ`, prepares `argv` (configured `shell` or `/bin/bash`) and `envp` (`TERM=xterm-256color`, `COLORTERM=truecolor`), and opens a `pipe2(O_CLOEXEC)` error pipe.
+3. Child calls only async-signal-safe functions: `setsid`, opens slave (`O_RDWR`), `TIOCSCTTY`, `dup2` to 0/1/2, `close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)`, restores default signal handlers (`SIGPIPE` -> `SIG_DFL`) and clears the signal mask, `chdir(HOME)` when set, injects `TERM_PROGRAM=terminal` and `TERM_PROGRAM_VERSION=0.4.0` via a stack-allocated pointer array (zero heap allocation, deduplicating any pre-existing entries), and calls `execve(...)`.
 4. Slave termios enables `IUTF8` so line erase removes whole UTF-8 characters.
-5. Closing a pane (or receiving EOF on its PTY) destroys that pane by calling `io_thread_stop_and_join()` first, then `pty_close_and_reap()` (closes master, sends `SIGHUP` to `-child_pid`, polls `waitpid(WNOHANG)` up to timeout, escalates to `SIGKILL` on `-child_pid` if needed, and reaps cleanly). Closing the last pane or the window iterates every pane across all tabs via `workspace_destroy()`, stopping/joining **all** I/O threads and reaping **all** child process groups with zero zombies or leaks.
+5. Closing a pane or window stops/joins **all** I/O threads (`io_thread_stop_and_join`) and reaps **all** child process groups (`pty_close_and_reap`) with zero zombies or leaks.
 
-## Terminal Engine, Reflow & BiDi Pipeline
+## Terminal Engine Subsystems
 
-- **UTF-8 decoder (`src/terminal/utf8.c`):** incremental byte-by-byte decoding with maximal-subpart `U+FFFD` replacement that preserves the next valid start byte.
-- **Parser (`src/terminal/parser.c`):** Paul Williams DEC ANSI state machine adapted for UTF-8. All 8-bit C1 (`0x80..0x9F`) transitions are disabled in every state so UTF-8 continuation bytes stay intact in `GROUND` and `OSC`. Uses `terminal_scan_ascii` on the `GROUND` hot path.
-- **Screen model & reflow (`src/terminal/screen.c`):**
-  - `TerminalCell` distinguishes empty/erased (`codepoint == 0`) from explicit spaces (`0x20`), holds up to 2 combining marks, packed colors (default / 256-index / 24-bit RGB), v0.2 attribute flags (`BOLD`, `UNDERLINE`, `INVERSE`, `DIM`, `ITALIC`, `STRIKETHROUGH`, `BLINK`, `HIDDEN`), and cell width (`1`, `2`, or `0` for wide-char continuation).
-  - `TerminalLine` tracks `wrapped` (soft-wrap) and `dirty`.
-  - Primary screen has a configurable scrollback ring (default 10,000, clamped `0..100,000`); alternate screen (`?1049`) has none.
-  - `screen_resize_reflow()` handles primary screen resizes: unwraps/re-wraps logical lines across `wrapped` flags, skips wide-char wrap padding cells so round-trips add zero phantom spaces, preserves explicit spaces up to last non-empty cell or cursor column, never splits `width == 2` cells (safe down to `1x1`), tracks `cursor`, `saved` (`DECSC`), and `csi_saved` (`CSI s`) positions (including `pending_wrap` widening and continuation-cell snapping), trims trailing blank lines before pushing to scrollback, pulls from scrollback on height grow, and enforces `scrollback_cap`. Alternate screen (`?1049`) keeps `screen_resize()` (truncate/pad).
-- **BiDi & HarfBuzz shaping (`src/terminal/bidi.c`):**
-  - `bidi_analyze_line()` takes a zero-cost fast path when `enabled == false` or a line has only LTR/ASCII/CJK codepoints (`has_bidi = false`, identity `v2l`/`l2v`, no FriBidi call).
-  - For mixed/RTL lines, runs FriBidi with `FRIBIDI_PAR_LTR` base direction, preserves atomic wide-char pairs (`width == 2` + `width == 0`) so wide CJK/emoji are never split or reversed, uses stack scratch buffers for `cols <= 256` with heap fallback, and splits `BidiRun`s on style, `is_rtl`, or `needs_shaping` changes (grouping RTL punctuation with adjacent Arabic runs so HarfBuzz mirrors and shapes in one pass).
-  - `bidi_shape_run_utf8()` extracts logical-order UTF-8 preserving combining marks and ZWNJ (`U+200C`), skipping `width == 0` continuation cells, and converting empty cells to `0x20`.
-  - `bidi_hb_shape_utf8()` provides direct HarfBuzz shaping (`hb_buffer_guess_segment_properties` + `hb_shape`); in the SDL3_ttf frontend, shaped runs are rendered with `TTF_SetFontDirection(face, TTF_DIRECTION_RTL/LTR)`.
-  - `bidi_visual_to_logical()` maps mouse clicks/drags onto logical screen columns; `bidi_logical_to_visual()` maps the active cursor to its visual position.
-- **Engine (`src/terminal/terminal.c`):** dispatches parsed events into screen operations, programmable tab stops (resized preserving user stops and defaulting new columns to 8-col stops), modes, charsets, fixed-format replies, and sanitized title updates (C0/DEL/C1 stripped, capped at 512 bytes). Exposes `terminal_sync_output()`, `terminal_mouse_mode()`, `terminal_mouse_sgr()`, `terminal_focus_events()`, and `terminal_cursor_style()`.
+- **UTF-8 decoder (`src/terminal/utf8.c`):** Incremental decoding with maximal-subpart `U+FFFD` replacement preserving the next valid start byte.
+- **Parser (`src/terminal/parser.c`):** Paul Williams DEC ANSI state machine with all 8-bit C1 (`0x80..0x9F`) transitions disabled in every state. Uses `terminal_scan_ascii` on the `GROUND` hot path. Supports lazy heap buffers for large OSC 52 payloads (`TERM_PARSER_MAX_OSC52_LEN = 1,500,000`) and APC payloads (`TERM_PARSER_MAX_APC_LEN = 16 MiB`), with `apc_dispatch` callback and `terminal_parser_destroy()`.
+- **Screen model, reflow & search (`src/terminal/screen.c`):**
+  - `TerminalCell` stores `codepoint` (`0` = empty/erased vs `0x20` = space), up to 2 combining marks, packed fg/bg colors, v0.2 attribute flags, `underline_color`, `underline_style` (`0..5`), `hyperlink_id`, and cell width (`0`/`1`/`2`).
+  - `TerminalLine` tracks `wrapped`, `dirty`, and `prompt_mark` (`TERM_PROMPT_NONE/A/B/C/D`), preserved across reflow.
+  - Per-screen 8-entry Kitty keyboard flag stack (`kbd_stack`) and monotonic `sb_dropped` eviction counter.
+  - `screen_resize_reflow()` handles primary screen resizes (skips wide-char wrap padding, preserves explicit spaces up to cursor/content, safe at `1x1`, tracks cursor/`DECSC`/`CSI s`, pulls from scrollback on grow); alternate screen (`?1049`) keeps `screen_resize()`.
+  - `screen_search()` scans scrollback + live screen for UTF-8 needles (case-sensitive or ASCII case-insensitive, skipping empty cells).
+- **Kitty graphics (`src/terminal/graphics.c`):** Parses APC `'G'` payloads (`a=t/T/p/d/q`, chunked `m=1`/`m=0`, `f=24/32/100`, `o=z` zlib inflate). Uses `libpng` with custom `png_error_fn`/`png_longjmp` + `setjmp` + `png_set_user_limits` + bounds-checked memory reader. Caps dimensions (`4096x4096`), payload (`16 MiB`), RGBA store (`64 MiB` with LRU eviction), and placements (`1024`). Automatically pruned via `gfx_on_scrollback_prune()` on ring eviction, reflow drop, and `ED 3`.
+- **BiDi & programming ligatures (`src/terminal/bidi.c`):**
+  - `bidi_analyze_line_ex(cells, cols, bidi_enabled, ligatures_enabled, out)` takes a fast path on pure LTR/ASCII/CJK lines without calling FriBidi.
+  - For RTL/mixed lines, runs FriBidi (`FRIBIDI_PAR_LTR` base direction) with atomic wide-char pairs, bijective `v2l`/`l2v` maps, and HarfBuzz/SDL3_ttf shaping in logical order preserving combining marks and ZWNJ (`U+200C`).
+  - When `ligatures_enabled` is true, scans LTR code runs for contiguous operator sequences (`! # $ % & * + - . / : ; < = > ? @ \ ^ | ~`) of length `2..8` with identical fg/bg/attributes/`hyperlink_id`/`underline_style`/`underline_color`, emitting `BidiRun{ is_rtl=false, needs_shaping=true, is_ligature=true }`.
+- **Engine (`src/terminal/terminal.c`):** Wires Kitty keyboard stack, OSC 8 deduplicated hyperlink table (`TERM_MAX_HYPERLINKS = 2048`, `TERM_MAX_URI_BYTES = 2048`, scheme allowlist `http://`, `https://`, `file://`, `mailto:`), OSC 133 prompt marks/exit status, OSC 52 strict Base64 clipboard write callback (1 MiB cap), OSC 10/11/12 dynamic color queries, undercurl/colored underline SGR, Kitty graphics APC dispatch, programmable tab stops, and sanitized window/tab titles.
 
 ## Frontend (`src/frontend/`)
 
-- **Configuration (`config.c`):** Pure slice-based INI parser supporting `charcoal`, `dracula`, `gruvbox`, `tokyo-night`, and `light` themes, `#RRGGBB` overrides, safe numeric/range clamping (`ERANGE`/`nan`/`inf`), regular-file check with 1 MiB cap, `$XDG_CONFIG_HOME/terminal/config.ini` or `$HOME/.config/terminal/config.ini`, and `config_write_example()`.
-- **Workspace layout (`layout.c`):** Up to 16 tabs (`TERM_MAX_TABS`), each with a binary split tree (`ratio = 0.5f`), compact scaled tab bar (hidden when `tab_count == 1`), non-overlapping split border gap (`gap_px = 2 * roundf(scale)`), directional focus (`Alt+Arrows`), hit testing, and safe collection/destruction helpers.
-- **Window (`window.c`):** Resizable HiDPI SDL3 window (`SDL_WINDOW_HIGH_PIXEL_DENSITY`), rect-relative cell geometry (`window_compute_grid_in_rect`, `window_pixel_to_cell_in_rect`, `window_log_to_px`), and window focus tracking.
-- **Fonts (`font.c`):** Optional `font_path` override with auto-discovery fallback; loads real regular/bold/italic/bold-italic faces (synthetic fallback when missing) plus dedicated `NotoNaskhArabic` shaping faces and `TTF_AddFallbackFont` fallbacks (Arabic/Persian, DejaVu Sans, CJK, symbols). Maintains a 2048-entry per-cell glyph LRU cache keyed by `(codepoint, combining[2], style, width)` and a 256-entry shaped-run LRU texture cache (`TERM_RUN_CACHE_CAP`). Supports live zoom (`font_set_base_size`) and hot reload (`font_reload`).
-- **Renderer (`renderer.c`):** Clipped multi-pane rendering, compact tab bar (supports shaped Persian tab titles), active/inactive split borders, full `TerminalAppConfig` theme/palette, coalesced background runs, `BOLD`/`DIM`/`ITALIC`/`UNDERLINE`/`INVERSE`/`STRIKETHROUGH`/`HIDDEN`, `DECSCUSR` block/underline/bar cursor with optional blink, `?2026` synchronized output hold (200 ms safety ceiling; active-tab scoped timeouts only when `dirty && sync_holding`), and BiDi + HarfBuzz run rendering.
-- **Input (`input.c`):** `SDL_StartTextInput(window)` with `KEY_DOWN` vs `TEXT_INPUT` deduplication, `DECCKM` arrows/Home/End, Left Alt `ESC` prefix without breaking `AltGr` (`SDL_KMOD_RALT`), tab/split/zoom/reload shortcuts, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006` SGR & X10; `Shift` bypasses for local selection/scroll), focus events (`?1004` `ESC[I`/`ESC[O` on window and pane focus changes), BiDi visual-to-logical selection mapping, paste sanitization, bracketed paste wrapping, and configurable multi-line unbracketed paste confirmation.
+- **Configuration (`config.c`):** Pure INI parser supporting 10 built-in themes (`charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`), `#RRGGBB` overrides, `opacity` (`0.25..1.0`), `ligatures`, `osc52_write`, `osc52_read`, `shell_integration`, `confirm_close_running`, `bold_is_bright`, safe clamping, 1 MiB regular-file check, and `config_write_example()`.
+- **Workspace layout (`layout.c`):** Up to 16 tabs (`TERM_MAX_TABS`), binary split tree per tab, auto-hidden compact tab bar, non-overlapping split borders, directional focus (`Alt+Arrows`), and hit testing.
+- **Window (`window.c`):** Resizable HiDPI SDL3 window with `SDL_SetWindowOpacity`, rect-relative grid/pixel mapping, focus tracking, and pointer cursor toggling (`SDL_SYSTEM_CURSOR_DEFAULT`/`POINTER`).
+- **Fonts & GPU glyph atlas (`font.c`):** Single `2048x2048` RGBA32 streaming shelf-packed glyph atlas (`TERM_ATLAS_PAD = 1`, `atlas_gen` reset tracking, white RGB + alpha tinted by `SDL_Vertex.color`), real bold/italic/bold-italic faces with resilient `font_reload()`, dedicated `NotoNaskhArabic` shaping faces + `TTF_AddFallbackFont` fallbacks, and shaped-run LRU cache for RTL Arabic/Persian and LTR programming ligatures.
+- **Sprites (`sprites.c`):** Pixel-snapped geometric rendering with shared edge rounding (`floorf(x+w+0.5f)`) for Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), Braille (`U+2800..U+28FF`), and Powerline (`U+E0B0..U+E0B3`) — zero 1px seams across DPI scales.
+- **Renderer (`renderer.c`):** Batched `SDL_RenderFillRects` backgrounds + single batched `SDL_RenderGeometry` call for atlas glyphs per pane, `sprite_draw()` for geometric sprites, Kitty Graphics texture cache (`z < 0` behind text, `z >= 0` over text, LRU cap 256), `SGR 4:1..5` underlines (including sine-wave curly undercurl) with `underline_color`, shaped RTL/ligature runs, translucent block cursor over shaped RTL runs, OSC 8 hover underline, UTF-8-safe tab titles, `Ctrl+Shift+F` search bar + match highlights, `bold_is_bright`, and `?2026` synchronized output hold (200 ms ceiling).
+- **Input (`input.c`):** `SDL_StartTextInput` deduplication, Kitty Keyboard Protocol encoding, `DECCKM`, Left Alt `ESC` prefix without breaking `AltGr`, tab/split/zoom/reload/search/prompt-jump shortcuts, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypass), `?1004` focus events across window/mouse/keyboard switches, BiDi- and ligature-aware selection mapping, safe OSC 8 `Ctrl+Click` launcher (scheme allowlist + control strip + double-fork `setsid` + `execvp("xdg-open")`, never `system()`), and paste safety.
 
 ## Security Model
 
-1. Parser bounds parameters (max 16 params, 8 sub-params, clamped to 65535) and string payloads (max 4096 bytes).
-2. Replies (`DSR 5/6`, primary `DA`, secondary `DA2`, `XTVERSION`) emit fixed formats only and never echo PTY data; they drop on full `outbound` and are rate-limited.
-3. OSC 52 clipboard access and title reporting are not implemented.
-4. Window/tab titles strip C0, DEL, and C1 control bytes and cap length at 512 bytes before display.
-5. `config_load_file()` enforces a regular-file check and 1 MiB size limit, rejecting malformed values cleanly.
-6. Terminal contents and keystrokes are never logged.
+1. Parser bounds CSI params (16 params, 8 sub-params, clamped `0..65535`), general strings (4096 B), OSC 52 (`1,500,000` B raw / `1 MiB` decoded), and APC (`16 MiB` raw).
+2. Replies (`DSR`, `DA`, `DA2`, `XTVERSION`, Kitty keyboard `? u`, Kitty graphics `OK`/error, `OSC 10/11/12`) emit fixed/sanitized formats only, drop on full `outbound`, and are rate-limited.
+3. OSC 52 read queries (`?`) are ignored by default (`osc52_read = false`).
+4. OSC 8 hyperlinks allow only `http://`, `https://`, `file://`, and `mailto:`, strip controls, cap at 2048 B / 2048 entries, and launch strictly via `execvp("xdg-open", ...)`.
+5. Kitty Graphics rejects non-direct mediums (`t=f`/`t`/`s`), caps dimensions (`4096x4096`) with overflow-safe math, bounds zlib inflation, uses `png_set_error_fn`/`setjmp` against corrupt PNGs, and enforces a 64 MiB LRU budget.
+6. Window/tab titles strip C0/DEL/C1 and cap at 512 bytes; `config_load_file()` enforces a regular-file check and 1 MiB cap.
+7. Terminal contents and keystrokes are never logged.

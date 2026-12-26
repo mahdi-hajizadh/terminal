@@ -1,4 +1,5 @@
 #include "terminal/screen.h"
+#include "terminal/utf8.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -16,7 +17,10 @@ static TerminalCell make_empty_cell(uint32_t bg)
     c.combining[1] = 0;
     c.foreground = TERM_COLOR_DEFAULT;
     c.background = bg;
+    c.underline_color = TERM_COLOR_DEFAULT;
     c.attributes = 0;
+    c.hyperlink_id = 0;
+    c.underline_style = TERM_ULINE_NONE;
     c.width = 1;
     return c;
 }
@@ -27,7 +31,10 @@ static void clear_cell_keep_bg(TerminalCell *cell)
     cell->combining[0] = 0;
     cell->combining[1] = 0;
     cell->foreground = TERM_COLOR_DEFAULT;
+    cell->underline_color = TERM_COLOR_DEFAULT;
     cell->attributes = 0;
+    cell->hyperlink_id = 0;
+    cell->underline_style = TERM_ULINE_NONE;
     cell->width = 1;
 }
 
@@ -57,6 +64,7 @@ void screen_fill_line(TerminalLine *line, int cols, uint32_t bg)
         line->cells[x] = empty;
     line->wrapped = false;
     line->dirty = true;
+    line->prompt_mark = TERM_PROMPT_NONE;
 }
 
 /* Clears the paired cell if x lands on either half of a wide character. */
@@ -405,11 +413,14 @@ bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
 
         /* Flatten logical line into `flat`, skipping wide-char wrap padding cells. */
         int flat_len = 0;
+        uint8_t line_prompt_mark = TERM_PROMPT_NONE;
         for (int pr = start_r; pr <= end_r; pr++) {
             const TerminalLine *src = screen_get_abs_line(sb, pr);
             const TerminalLine *next = (pr < end_r) ? screen_get_abs_line(sb, pr + 1) : NULL;
             if (!src)
                 continue;
+            if (line_prompt_mark == TERM_PROMPT_NONE && src->prompt_mark != TERM_PROMPT_NONE)
+                line_prompt_mark = src->prompt_mark;
 
             bool skip_last_pad = false;
             if (next && old_cols >= 2 &&
@@ -486,6 +497,7 @@ bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
             reflow_out_free(&out);
             return false;
         }
+        dst->prompt_mark = line_prompt_mark;
 
         if (keep_len == 0) {
             if (cur_in_line && !cur_mapped) {
@@ -712,6 +724,7 @@ bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
     sb->sb_lines = new_sb_lines;
     sb->sb_head = 0;
     sb->sb_count = new_sb_count;
+    sb->sb_dropped += (uint64_t)sb_drop;
     sb->cols = new_cols;
     sb->rows = new_rows;
     sb->scroll_top = 0;
@@ -790,6 +803,7 @@ static void push_scrollback(ScreenBuffer *sb, TerminalLine *evicted, uint32_t bg
     } else {
         dst_idx = sb->sb_head;
         sb->sb_head = (sb->sb_head + 1) % sb->sb_cap;
+        sb->sb_dropped++;
     }
 
     TerminalLine *slot = &sb->sb_lines[dst_idx];
@@ -1092,6 +1106,8 @@ static void attach_combining(ScreenBuffer *sb, uint32_t cp)
 
 void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
                           uint32_t fg, uint32_t bg, uint16_t attrs,
+                          uint32_t ul_color, uint8_t ul_style,
+                          uint16_t hyperlink_id,
                           bool auto_wrap, bool insert_mode,
                           bool save_to_scrollback, uint32_t erase_bg)
 {
@@ -1144,14 +1160,20 @@ void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
     cell.combining[1] = 0;
     cell.foreground = fg;
     cell.background = bg;
+    cell.underline_color = ul_color;
     cell.attributes = attrs;
+    cell.hyperlink_id = hyperlink_id;
+    cell.underline_style = ul_style;
     cell.width = (uint8_t)w;
     line->cells[col] = cell;
 
     if (w == 2) {
         TerminalCell cont = make_empty_cell(bg);
         cont.foreground = fg;
+        cont.underline_color = ul_color;
         cont.attributes = attrs;
+        cont.hyperlink_id = hyperlink_id;
+        cont.underline_style = ul_style;
         cont.width = 0;
         line->cells[col + 1] = cont;
     }
@@ -1336,4 +1358,95 @@ char *screen_extract_text(const ScreenBuffer *sb,
 
     out.data[out.len] = '\0';
     return out.data;
+}
+
+static uint32_t fold_case_cp(uint32_t cp)
+{
+    if (cp >= 'A' && cp <= 'Z')
+        return cp + ('a' - 'A');
+    return cp;
+}
+
+size_t screen_search(const ScreenBuffer *sb,
+                     const char *utf8_needle,
+                     bool case_sensitive,
+                     TerminalSearchMatch *out,
+                     size_t max_matches)
+{
+    if (!sb || !utf8_needle || utf8_needle[0] == '\0' || sb->cols < 1 || sb->rows < 1)
+        return 0;
+
+    /* Decode UTF-8 needle into codepoints. */
+    size_t nbytes = strlen(utf8_needle);
+    uint32_t *needle = malloc((nbytes + 1) * sizeof(uint32_t));
+    if (!needle)
+        return 0;
+
+    Utf8Decoder dec;
+    utf8_decoder_reset(&dec);
+    size_t nlen = 0;
+    for (size_t i = 0; i < nbytes; i++) {
+        uint32_t cp[2];
+        size_t cnt = utf8_decoder_feed(&dec, (uint8_t)utf8_needle[i], cp);
+        for (size_t k = 0; k < cnt; k++)
+            needle[nlen++] = case_sensitive ? cp[k] : fold_case_cp(cp[k]);
+    }
+    uint32_t flushed;
+    if (utf8_decoder_flush(&dec, &flushed) > 0)
+        needle[nlen++] = case_sensitive ? flushed : fold_case_cp(flushed);
+
+    if (nlen == 0) {
+        free(needle);
+        return 0;
+    }
+
+    int total_rows = sb->sb_count + sb->rows;
+    size_t matches = 0;
+
+    for (int r = 0; r < total_rows; r++) {
+        const TerminalLine *line = screen_get_abs_line(sb, r);
+        if (!line)
+            continue;
+
+        for (int c = 0; c < sb->cols; c++) {
+            const TerminalCell *start = &line->cells[c];
+            if (start->width == 0 || start->codepoint == 0)
+                continue;
+            uint32_t scp = start->codepoint;
+            if (!case_sensitive)
+                scp = fold_case_cp(scp);
+            if (scp != needle[0])
+                continue;
+
+            int cur = c;
+            size_t matched = 0;
+            while (matched < nlen && cur < sb->cols) {
+                const TerminalCell *cell = &line->cells[cur];
+                if (cell->width == 0) {
+                    cur++;
+                    continue;
+                }
+                if (cell->codepoint == 0)
+                    break;
+                uint32_t ccp = cell->codepoint;
+                if (!case_sensitive)
+                    ccp = fold_case_cp(ccp);
+                if (ccp != needle[matched])
+                    break;
+                matched++;
+                cur += (cell->width == 2) ? 2 : 1;
+            }
+            if (matched == nlen) {
+                if (out && matches < max_matches) {
+                    out[matches].abs_row = r;
+                    out[matches].col = c;
+                    out[matches].len = cur - c;
+                }
+                matches++;
+            }
+        }
+    }
+
+    free(needle);
+    return matches;
 }

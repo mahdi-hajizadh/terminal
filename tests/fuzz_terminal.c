@@ -18,6 +18,13 @@ static void fuzz_title(void *user, const char *utf8_title)
     (void)utf8_title;
 }
 
+static void fuzz_clip(void *user, const char *utf8_text, size_t len)
+{
+    (void)user;
+    (void)utf8_text;
+    (void)len;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static int locale_init = 0;
@@ -41,6 +48,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .scrollback_lines = 64,
         .reply = fuzz_reply,
         .title = fuzz_title,
+        .clipboard_write = fuzz_clip,
+        .default_fg_rgb = 0xE6E6E6u,
+        .default_bg_rgb = 0x1A1A1Au,
+        .default_cursor_rgb = 0xFFFFFFu,
         .user = NULL,
     };
 
@@ -65,12 +76,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
     }
 
-    /* Exercise read-only getters and selection extraction. */
+    /* Exercise read-only getters, search, prompts, hyperlinks, graphics, extraction. */
     const TerminalScreen *sc = terminal_screen(t);
     if (sc && sc->rows > 0 && sc->columns > 0) {
         int total = terminal_scrollback_count(t) + sc->rows;
         char *txt = terminal_extract_text(t, 0, 0, total - 1, sc->columns - 1);
         free(txt);
+
+        TerminalSearchMatch matches[8];
+        (void)terminal_search(t, "a", false, matches, 8);
+        (void)terminal_find_prompt_row(t, total, -1);
+        (void)terminal_kitty_kbd_flags(t);
+        (void)terminal_command_running(t);
+        (void)terminal_last_exit_code(t);
+        (void)terminal_hyperlink_uri(t, 1);
+        (void)terminal_graphics(t);
     }
     terminal_clear_dirty(t);
     terminal_destroy(t);

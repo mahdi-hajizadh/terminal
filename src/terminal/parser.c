@@ -1,5 +1,6 @@
 #include "terminal/parser.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "terminal/asm.h"
@@ -119,6 +120,32 @@ static void osc_start(TerminalParser *p)
     utf8_decoder_reset(&p->osc_utf8);
     p->osc_len = 0u;
     p->osc_truncated = false;
+    p->osc_is_52 = false;
+}
+
+static bool osc_ensure_dyn(TerminalParser *p, size_t needed)
+{
+    if (needed <= p->osc_dyn_cap) {
+        return true;
+    }
+    size_t ncap = p->osc_dyn_cap ? p->osc_dyn_cap * 2u : 8192u;
+    while (ncap < needed) {
+        if (ncap >= TERM_PARSER_MAX_OSC52_LEN) {
+            ncap = TERM_PARSER_MAX_OSC52_LEN;
+            break;
+        }
+        ncap *= 2u;
+    }
+    if (ncap < needed) {
+        return false;
+    }
+    uint8_t *nb = realloc(p->osc_dyn, ncap);
+    if (!nb) {
+        return false;
+    }
+    p->osc_dyn = nb;
+    p->osc_dyn_cap = ncap;
+    return true;
 }
 
 static void osc_emit_cp(TerminalParser *p, uint32_t cp)
@@ -128,12 +155,40 @@ static void osc_emit_cp(TerminalParser *p, uint32_t cp)
     }
     char enc[4];
     size_t n = utf8_encode(cp, enc);
-    if (p->osc_len + n > TERM_PARSER_MAX_STRING_LEN) {
+
+    /* Recognize OSC 52 prefix ("52;") so large clipboard writes can spill to osc_dyn. */
+    if (!p->osc_is_52 && p->osc_len >= 3u &&
+        p->osc_buf[0] == '5' && p->osc_buf[1] == '2' && p->osc_buf[2] == ';') {
+        p->osc_is_52 = true;
+    }
+
+    size_t max_len = (p->osc_is_52 && p->callbacks.osc_dispatch != NULL)
+                         ? TERM_PARSER_MAX_OSC52_LEN
+                         : TERM_PARSER_MAX_STRING_LEN;
+    if (p->osc_len + n > max_len) {
         p->osc_truncated = true;
         return;
     }
-    memcpy(p->osc_buf + p->osc_len, enc, n);
-    p->osc_len += n;
+
+    if (p->osc_len + n <= TERM_PARSER_MAX_STRING_LEN) {
+        memcpy(p->osc_buf + p->osc_len, enc, n);
+        p->osc_len += n;
+        if (!p->osc_is_52 && p->osc_len >= 3u &&
+            p->osc_buf[0] == '5' && p->osc_buf[1] == '2' && p->osc_buf[2] == ';') {
+            p->osc_is_52 = true;
+        }
+    } else {
+        bool was_inline = (p->osc_len <= TERM_PARSER_MAX_STRING_LEN);
+        if (!osc_ensure_dyn(p, p->osc_len + n)) {
+            p->osc_truncated = true;
+            return;
+        }
+        if (was_inline) {
+            memcpy(p->osc_dyn, p->osc_buf, p->osc_len);
+        }
+        memcpy(p->osc_dyn + p->osc_len, enc, n);
+        p->osc_len += n;
+    }
 }
 
 static void osc_put_byte(TerminalParser *p, uint8_t byte)
@@ -152,9 +207,36 @@ static void osc_finish_dispatch(TerminalParser *p)
         osc_emit_cp(p, flushed);
     }
     if (p->callbacks.osc_dispatch != NULL) {
-        p->callbacks.osc_dispatch(p->user, p->osc_buf, p->osc_len, p->osc_truncated);
+        const uint8_t *buf = (p->osc_len > TERM_PARSER_MAX_STRING_LEN && p->osc_dyn != NULL)
+                                 ? p->osc_dyn
+                                 : p->osc_buf;
+        p->callbacks.osc_dispatch(p->user, buf, p->osc_len, p->osc_truncated);
     }
     osc_start(p);
+}
+
+static void apc_start(TerminalParser *p)
+{
+    p->in_apc = true;
+    p->apc_len = 0u;
+    p->apc_truncated = false;
+    p->str_len = 0u;
+    p->str_truncated = false;
+}
+
+static void apc_cancel(TerminalParser *p)
+{
+    p->in_apc = false;
+    p->apc_len = 0u;
+    p->apc_truncated = false;
+}
+
+static void apc_finish_dispatch(TerminalParser *p)
+{
+    if (p->in_apc && p->callbacks.apc_dispatch != NULL) {
+        p->callbacks.apc_dispatch(p->user, p->apc_buf, p->apc_len, p->apc_truncated);
+    }
+    apc_cancel(p);
 }
 
 static void dcs_unhook_if_needed(TerminalParser *p)
@@ -179,6 +261,7 @@ static void handle_abort_to_ground(TerminalParser *p, uint8_t byte)
     }
     dcs_unhook_if_needed(p);
     osc_start(p);
+    apc_cancel(p);
     p->st_source = TERM_ST_NONE;
     p->str_len = 0u;
     p->str_truncated = false;
@@ -243,6 +326,8 @@ static void process_escape(TerminalParser *p, uint8_t byte)
         /* 7-bit ST (ESC \) terminating OSC, DCS, SOS, PM, or APC. */
         if (src == TERM_ST_OSC) {
             osc_finish_dispatch(p);
+        } else if (src == TERM_ST_SOS_PM_APC) {
+            apc_finish_dispatch(p);
         }
         p->state = TERM_STATE_GROUND;
         return;
@@ -251,6 +336,8 @@ static void process_escape(TerminalParser *p, uint8_t byte)
     /* If we came from an OSC/string state and saw ESC + non-'\', discard it. */
     if (src == TERM_ST_OSC) {
         osc_start(p);
+    } else if (src == TERM_ST_SOS_PM_APC) {
+        apc_cancel(p);
     }
 
     switch (byte) {
@@ -260,9 +347,13 @@ static void process_escape(TerminalParser *p, uint8_t byte)
         break;
     case 0x58u: /* X -> SOS */
     case 0x5Eu: /* ^ -> PM  */
-    case 0x5Fu: /* _ -> APC */
+        apc_cancel(p);
         p->str_len = 0u;
         p->str_truncated = false;
+        p->state = TERM_STATE_SOS_PM_APC_STRING;
+        break;
+    case 0x5Fu: /* _ -> APC */
+        apc_start(p);
         p->state = TERM_STATE_SOS_PM_APC_STRING;
         break;
     case 0x5Bu: /* [ -> CSI */
@@ -552,6 +643,31 @@ static void process_osc_string(TerminalParser *p, uint8_t byte)
 
 static void process_sos_pm_apc_string(TerminalParser *p, uint8_t byte)
 {
+    if (p->in_apc && p->callbacks.apc_dispatch != NULL) {
+        if (p->apc_truncated) {
+            return;
+        }
+        if (p->apc_len >= TERM_PARSER_MAX_APC_LEN) {
+            p->apc_truncated = true;
+            return;
+        }
+        if (p->apc_len == p->apc_cap) {
+            size_t ncap = p->apc_cap ? p->apc_cap * 2u : 1024u;
+            if (ncap > TERM_PARSER_MAX_APC_LEN) {
+                ncap = TERM_PARSER_MAX_APC_LEN;
+            }
+            uint8_t *nb = realloc(p->apc_buf, ncap);
+            if (!nb) {
+                p->apc_truncated = true;
+                return;
+            }
+            p->apc_buf = nb;
+            p->apc_cap = ncap;
+        }
+        p->apc_buf[p->apc_len++] = byte;
+        return;
+    }
+
     (void)byte;
     if (p->str_len < TERM_PARSER_MAX_STRING_LEN) {
         p->str_len++;
@@ -586,8 +702,25 @@ void terminal_parser_reset(TerminalParser *p)
     clear_csi(p);
     utf8_decoder_reset(&p->ground_utf8);
     osc_start(p);
+    apc_cancel(p);
     p->str_len = 0u;
     p->str_truncated = false;
+}
+
+void terminal_parser_destroy(TerminalParser *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    free(p->osc_dyn);
+    p->osc_dyn = NULL;
+    p->osc_dyn_cap = 0u;
+    free(p->apc_buf);
+    p->apc_buf = NULL;
+    p->apc_len = 0u;
+    p->apc_cap = 0u;
+    p->apc_truncated = false;
+    p->in_apc = false;
 }
 
 void terminal_parser_feed(TerminalParser *p, const uint8_t *data, size_t len)
