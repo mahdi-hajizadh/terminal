@@ -1,0 +1,78 @@
+#include <locale.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "terminal/terminal.h"
+
+static void fuzz_reply(void *user, const uint8_t *data, size_t len)
+{
+    (void)user;
+    (void)data;
+    (void)len;
+}
+
+static void fuzz_title(void *user, const char *utf8_title)
+{
+    (void)user;
+    (void)utf8_title;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static int locale_init = 0;
+    if (!locale_init) {
+        setlocale(LC_CTYPE, "");
+        locale_init = 1;
+    }
+
+    int cols = 80;
+    int rows = 24;
+    if (size >= 2) {
+        cols = 1 + (int)(data[0] % 120u);
+        rows = 1 + (int)(data[1] % 48u);
+        data += 2;
+        size -= 2;
+    }
+
+    TerminalConfig cfg = {
+        .columns = cols,
+        .rows = rows,
+        .scrollback_lines = 64,
+        .reply = fuzz_reply,
+        .title = fuzz_title,
+        .user = NULL,
+    };
+
+    Terminal *t = terminal_create(&cfg);
+    if (!t)
+        return 0;
+
+    /* Feed in chunks and occasionally resize mid-stream. */
+    size_t pos = 0;
+    while (pos < size) {
+        size_t chunk = (size_t)(data[pos] & 0x3Fu) + 1u;
+        if (chunk > size - pos)
+            chunk = size - pos;
+        terminal_feed(t, data + pos, chunk);
+        pos += chunk;
+
+        if (pos + 2 < size && data[pos] == 0xFFu) {
+            int nc = 1 + (int)(data[pos + 1] % 100u);
+            int nr = 1 + (int)(data[pos + 2] % 40u);
+            (void)terminal_resize(t, nc, nr);
+            pos += 3;
+        }
+    }
+
+    /* Exercise read-only getters and selection extraction. */
+    const TerminalScreen *sc = terminal_screen(t);
+    if (sc && sc->rows > 0 && sc->columns > 0) {
+        int total = terminal_scrollback_count(t) + sc->rows;
+        char *txt = terminal_extract_text(t, 0, 0, total - 1, sc->columns - 1);
+        free(txt);
+    }
+    terminal_clear_dirty(t);
+    terminal_destroy(t);
+    return 0;
+}

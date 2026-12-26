@@ -1,0 +1,642 @@
+#include <locale.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "terminal/screen.h"
+#include "terminal/terminal.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+typedef struct {
+    char reply_buf[1024];
+    size_t reply_len;
+    char title_buf[1024];
+    int title_calls;
+} TestSink;
+
+static void sink_reply(void *user, const uint8_t *data, size_t len)
+{
+    TestSink *s = user;
+    if (s->reply_len + len < sizeof(s->reply_buf)) {
+        memcpy(s->reply_buf + s->reply_len, data, len);
+        s->reply_len += len;
+        s->reply_buf[s->reply_len] = '\0';
+    }
+}
+
+static void sink_title(void *user, const char *utf8_title)
+{
+    TestSink *s = user;
+    s->title_calls++;
+    size_t n = strlen(utf8_title);
+    if (n >= sizeof(s->title_buf))
+        n = sizeof(s->title_buf) - 1;
+    memcpy(s->title_buf, utf8_title, n);
+    s->title_buf[n] = '\0';
+}
+
+static Terminal *make_term(int cols, int rows, int sb, TestSink *sink)
+{
+    TerminalConfig cfg = {
+        .columns = cols,
+        .rows = rows,
+        .scrollback_lines = sb,
+        .reply = sink ? sink_reply : NULL,
+        .title = sink ? sink_title : NULL,
+        .user = sink,
+    };
+    Terminal *t = terminal_create(&cfg);
+    CHECK(t != NULL);
+    return t;
+}
+
+static void feed_str(Terminal *t, const char *s)
+{
+    terminal_feed(t, (const uint8_t *)s, strlen(s));
+}
+
+static uint32_t cell_cp(const Terminal *t, int row, int col)
+{
+    const TerminalScreen *sc = terminal_screen(t);
+    CHECK(row >= 0 && row < sc->rows && col >= 0 && col < sc->columns);
+    return sc->lines[row].cells[col].codepoint;
+}
+
+static const TerminalCell *cell_at(const Terminal *t, int row, int col)
+{
+    const TerminalScreen *sc = terminal_screen(t);
+    CHECK(row >= 0 && row < sc->rows && col >= 0 && col < sc->columns);
+    return &sc->lines[row].cells[col];
+}
+
+static void test_controls_and_cursor(void)
+{
+    Terminal *t = make_term(20, 6, 100, NULL);
+
+    /* BEL ignored, HT 8-col tabs, BS, CR, LF, VT, FF */
+    feed_str(t, "A\x07\tB");
+    CHECK(cell_cp(t, 0, 0) == 'A');
+    CHECK(cell_cp(t, 0, 8) == 'B');
+
+    feed_str(t, "\bC\rD\nE\x0b" "F\x0c" "G");
+    CHECK(cell_cp(t, 0, 8) == 'C');
+    CHECK(cell_cp(t, 0, 0) == 'D');
+    CHECK(cell_cp(t, 1, 1) == 'E');
+    CHECK(cell_cp(t, 2, 2) == 'F');
+    CHECK(cell_cp(t, 3, 3) == 'G');
+
+    /* CUP, HVP, CUU, CUD, CUF, CUB, CNL, CPL, CHA, VPA */
+    feed_str(t, "\x1b[3;5HX");     /* (2,4) */
+    CHECK(cell_cp(t, 2, 4) == 'X');
+    feed_str(t, "\x1b[2;3fY");     /* (1,2) */
+    CHECK(cell_cp(t, 1, 2) == 'Y');
+    feed_str(t, "\x1b[1A\x1b[2CZ"); /* (0,5) */
+    CHECK(cell_cp(t, 0, 5) == 'Z');
+    feed_str(t, "\x1b[2B\x1b[3DW"); /* (2,3) */
+    CHECK(cell_cp(t, 2, 3) == 'W');
+    feed_str(t, "\x1b[2E!");       /* (4,0) */
+    CHECK(cell_cp(t, 4, 0) == '!');
+    feed_str(t, "\x1b[3F?");       /* (1,0) */
+    CHECK(cell_cp(t, 1, 0) == '?');
+    feed_str(t, "\x1b[10G@");      /* (1,9) */
+    CHECK(cell_cp(t, 1, 9) == '@');
+    feed_str(t, "\x1b[5d#");       /* (4,10) */
+    CHECK(cell_cp(t, 4, 10) == '#');
+
+    /* DECSC/DECRC (ESC 7/8) saves/restores cursor AND SGR */
+    feed_str(t, "\x1b[2;4H\x1b[1;31m\x1b" "7");
+    feed_str(t, "\x1b[5;10H\x1b[0m\x1b" "8" "Q");
+    CHECK(cell_cp(t, 1, 3) == 'Q');
+    CHECK((cell_at(t, 1, 3)->attributes & TERM_ATTR_BOLD) != 0);
+    CHECK(cell_at(t, 1, 3)->foreground == TERM_COLOR_PACK_INDEX(1));
+
+    /* CSI s / CSI u saves/restores cursor position */
+    feed_str(t, "\x1b[4;7H\x1b[s\x1b[1;1H\x1b[u" "R");
+    CHECK(cell_cp(t, 3, 6) == 'R');
+
+    terminal_destroy(t);
+}
+
+static void test_erase_edit_rep_irm_bce(void)
+{
+    Terminal *t = make_term(12, 4, 100, NULL);
+
+    /* Fill line 0 with abcdefghij */
+    feed_str(t, "abcdefghij");
+    CHECK(cell_cp(t, 0, 0) == 'a' && cell_cp(t, 0, 9) == 'j');
+
+    /* REP (CSI Ps b) */
+    feed_str(t, "\x1b[2;1HZ\x1b[4b");
+    for (int c = 0; c < 5; c++)
+        CHECK(cell_cp(t, 1, c) == 'Z');
+    CHECK(cell_cp(t, 1, 5) == 0);
+
+    /* IRM (CSI 4 h/l) */
+    feed_str(t, "\x1b[1;3H\x1b[4h12\x1b[4l");
+    CHECK(cell_cp(t, 0, 0) == 'a');
+    CHECK(cell_cp(t, 0, 1) == 'b');
+    CHECK(cell_cp(t, 0, 2) == '1');
+    CHECK(cell_cp(t, 0, 3) == '2');
+    CHECK(cell_cp(t, 0, 4) == 'c');
+    CHECK(cell_cp(t, 0, 11) == 'j');
+
+    /* ICH & DCH with BCE */
+    uint32_t blue_bg = TERM_COLOR_PACK_INDEX(4);
+    feed_str(t, "\x1b[44m");
+    feed_str(t, "\x1b[1;2H\x1b[2@"); /* insert 2 blanks at col 1 */
+    CHECK(cell_cp(t, 0, 1) == 0 && cell_at(t, 0, 1)->background == blue_bg);
+    CHECK(cell_cp(t, 0, 2) == 0 && cell_at(t, 0, 2)->background == blue_bg);
+    CHECK(cell_cp(t, 0, 3) == 'b');
+
+    feed_str(t, "\x1b[1;2H\x1b[2P"); /* delete 2 at col 1 */
+    CHECK(cell_cp(t, 0, 1) == 'b');
+    CHECK(cell_cp(t, 0, 10) == 0 && cell_at(t, 0, 10)->background == blue_bg);
+    CHECK(cell_cp(t, 0, 11) == 0 && cell_at(t, 0, 11)->background == blue_bg);
+
+    /* ECH with BCE */
+    feed_str(t, "\x1b[1;1H\x1b[3X");
+    for (int c = 0; c < 3; c++) {
+        CHECK(cell_cp(t, 0, c) == 0);
+        CHECK(cell_at(t, 0, c)->background == blue_bg);
+    }
+    CHECK(cell_cp(t, 0, 3) == '2');
+
+    /* EL 0, 1, 2 with BCE */
+    uint32_t red_bg = TERM_COLOR_PACK_INDEX(1);
+    feed_str(t, "\x1b[0m\x1b[3;1H0123456789");
+    feed_str(t, "\x1b[41m\x1b[3;8H\x1b[0K"); /* EL 0 */
+    CHECK(cell_cp(t, 2, 6) == '6');
+    CHECK(cell_cp(t, 2, 7) == 0 && cell_at(t, 2, 7)->background == red_bg);
+    feed_str(t, "\x1b[3;3H\x1b[1K");        /* EL 1 */
+    CHECK(cell_cp(t, 2, 2) == 0 && cell_at(t, 2, 2)->background == red_bg);
+    CHECK(cell_cp(t, 2, 3) == '3');
+    feed_str(t, "\x1b[3;1H\x1b[2K");        /* EL 2 */
+    CHECK(cell_cp(t, 2, 3) == 0 && cell_at(t, 2, 3)->background == red_bg);
+
+    /* IL & DL with BCE */
+    feed_str(t, "\x1b[0m\x1b[1;1HL0\x1b[2;1HL1\x1b[3;1HL2\x1b[4;1HL3");
+    feed_str(t, "\x1b[42m\x1b[2;1H\x1b[1L");
+    CHECK(cell_cp(t, 0, 1) == '0');
+    CHECK(cell_cp(t, 1, 0) == 0 && cell_at(t, 1, 0)->background == TERM_COLOR_PACK_INDEX(2));
+    CHECK(cell_cp(t, 2, 1) == '1');
+    CHECK(cell_cp(t, 3, 1) == '2');
+
+    feed_str(t, "\x1b[2;1H\x1b[1M");
+    CHECK(cell_cp(t, 1, 1) == '1');
+    CHECK(cell_cp(t, 2, 1) == '2');
+    CHECK(cell_cp(t, 3, 0) == 0 && cell_at(t, 3, 0)->background == TERM_COLOR_PACK_INDEX(2));
+
+    /* ED 0, 1, 2, 3 (scrollback clear) */
+    feed_str(t, "\x1b[0m\x1b[4;1H\n\n\n\n");
+    CHECK(terminal_scrollback_count(t) > 0);
+    feed_str(t, "\x1b[3J");
+    CHECK(terminal_scrollback_count(t) == 0);
+
+    feed_str(t, "\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD");
+    feed_str(t, "\x1b[45m\x1b[2;3H\x1b[0J"); /* ED 0 */
+    CHECK(cell_cp(t, 1, 1) == 'B');
+    CHECK(cell_cp(t, 1, 2) == 0 && cell_at(t, 1, 2)->background == TERM_COLOR_PACK_INDEX(5));
+    CHECK(cell_cp(t, 3, 0) == 0 && cell_at(t, 3, 0)->background == TERM_COLOR_PACK_INDEX(5));
+
+    feed_str(t, "\x1b[0m\x1b[1;1HAAAA\x1b[2;1HBBBB");
+    feed_str(t, "\x1b[46m\x1b[2;2H\x1b[1J"); /* ED 1 */
+    CHECK(cell_cp(t, 0, 0) == 0 && cell_at(t, 0, 0)->background == TERM_COLOR_PACK_INDEX(6));
+    CHECK(cell_cp(t, 1, 1) == 0 && cell_at(t, 1, 1)->background == TERM_COLOR_PACK_INDEX(6));
+    CHECK(cell_cp(t, 1, 2) == 'B');
+
+    feed_str(t, "\x1b[43m\x1b[2J");          /* ED 2 */
+    CHECK(cell_cp(t, 1, 2) == 0 && cell_at(t, 1, 2)->background == TERM_COLOR_PACK_INDEX(3));
+
+    terminal_destroy(t);
+}
+
+static void test_scrolling_and_decstbm(void)
+{
+    Terminal *t = make_term(10, 5, 100, NULL);
+
+    feed_str(t, "L0\r\nL1\r\nL2\r\nL3\r\nL4");
+    /* Scroll region rows 2..4 (1-based) */
+    feed_str(t, "\x1b[2;4r");
+    int r = -1, c = -1;
+    terminal_cursor_pos(t, &r, &c);
+    CHECK(r == 0 && c == 0);
+
+    /* Move to bottom of region (row 3 zero-based) and IND */
+    feed_str(t, "\x1b[4;1H\x1b" "D" "NEW");
+    CHECK(cell_cp(t, 0, 1) == '0'); /* outside region untouched */
+    CHECK(cell_cp(t, 1, 1) == '2'); /* L2 moved up */
+    CHECK(cell_cp(t, 2, 1) == '3');
+    CHECK(cell_cp(t, 3, 0) == 'N');
+    CHECK(cell_cp(t, 4, 1) == '4'); /* outside region untouched */
+    CHECK(terminal_scrollback_count(t) == 0); /* top > 0 does not pollute scrollback */
+
+    /* RI at top of region scrolls region down */
+    feed_str(t, "\x1b[2;1H\x1b" "M" "TOP");
+    CHECK(cell_cp(t, 1, 0) == 'T');
+    CHECK(cell_cp(t, 2, 1) == '2');
+    CHECK(cell_cp(t, 3, 1) == '3');
+    CHECK(cell_cp(t, 4, 1) == '4');
+
+    /* SU & SD */
+    feed_str(t, "\x1b[1S");
+    CHECK(cell_cp(t, 1, 1) == '2');
+    CHECK(cell_cp(t, 3, 0) == 0);
+
+    feed_str(t, "\x1b[1T");
+    CHECK(cell_cp(t, 1, 0) == 0);
+    CHECK(cell_cp(t, 2, 1) == '2');
+
+    /* NEL */
+    feed_str(t, "\x1b[1;5H\x1b" "E" "Z");
+    CHECK(cell_cp(t, 1, 0) == 'Z');
+
+    /* DECOM (?6) */
+    feed_str(t, "\x1b[?6h\x1b[1;1H" "O");
+    CHECK(cell_cp(t, 1, 0) == 'O'); /* row 1 inside region 2..4 -> abs row 1 */
+    feed_str(t, "\x1b[99;1H" "B");
+    CHECK(cell_cp(t, 3, 0) == 'B'); /* clamped to scroll_bottom (3) */
+    feed_str(t, "\x1b[?6l");
+
+    terminal_destroy(t);
+}
+
+static void test_sgr_colors_and_attrs(void)
+{
+    Terminal *t = make_term(20, 4, 10, NULL);
+
+    /* Bold, underline, inverse, 16-color + bright */
+    feed_str(t, "\x1b[1;4;7;31;102mA");
+    const TerminalCell *a = cell_at(t, 0, 0);
+    CHECK(a->codepoint == 'A');
+    CHECK(a->attributes == (TERM_ATTR_BOLD | TERM_ATTR_UNDERLINE | TERM_ATTR_INVERSE));
+    CHECK(a->foreground == TERM_COLOR_PACK_INDEX(1));
+    CHECK(a->background == TERM_COLOR_PACK_INDEX(10));
+
+    /* Turn off bold/underline/inverse individually */
+    feed_str(t, "\x1b[22;24;27;39;49mB");
+    const TerminalCell *b = cell_at(t, 0, 1);
+    CHECK(b->attributes == 0);
+    CHECK(b->foreground == TERM_COLOR_DEFAULT);
+    CHECK(b->background == TERM_COLOR_DEFAULT);
+
+    /* 256-color semicolon and colon forms */
+    feed_str(t, "\x1b[38;5;200;48;5;17mC");
+    CHECK(cell_at(t, 0, 2)->foreground == TERM_COLOR_PACK_INDEX(200));
+    CHECK(cell_at(t, 0, 2)->background == TERM_COLOR_PACK_INDEX(17));
+
+    feed_str(t, "\x1b[38:5:123;48:5:234mD");
+    CHECK(cell_at(t, 0, 3)->foreground == TERM_COLOR_PACK_INDEX(123));
+    CHECK(cell_at(t, 0, 3)->background == TERM_COLOR_PACK_INDEX(234));
+
+    /* RGB semicolon and colon forms (both with and without colorspace slot) */
+    feed_str(t, "\x1b[38;2;10;20;30;48;2;40;50;60mE");
+    CHECK(cell_at(t, 0, 4)->foreground == TERM_COLOR_PACK_RGB(10, 20, 30));
+    CHECK(cell_at(t, 0, 4)->background == TERM_COLOR_PACK_RGB(40, 50, 60));
+
+    feed_str(t, "\x1b[38:2::111:122:133;48:2:0:1:2:3mF");
+    CHECK(cell_at(t, 0, 5)->foreground == TERM_COLOR_PACK_RGB(111, 122, 133));
+    CHECK(cell_at(t, 0, 5)->background == TERM_COLOR_PACK_RGB(1, 2, 3));
+
+    feed_str(t, "\x1b[38:2:9:8:7mG");
+    CHECK(cell_at(t, 0, 6)->foreground == TERM_COLOR_PACK_RGB(9, 8, 7));
+
+    terminal_destroy(t);
+}
+
+static void test_modes_alt_screen_charsets_replies(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(10, 4, 50, &sink);
+
+    CHECK(terminal_cursor_visible(t) == true);
+    CHECK(terminal_app_cursor_keys(t) == false);
+    CHECK(terminal_bracketed_paste(t) == false);
+    CHECK(terminal_alt_screen(t) == false);
+
+    feed_str(t, "\x1b[?1h\x1b[?25l\x1b[?2004h");
+    CHECK(terminal_app_cursor_keys(t) == true);
+    CHECK(terminal_cursor_visible(t) == false);
+    CHECK(terminal_bracketed_paste(t) == true);
+
+    feed_str(t, "\x1b[?1l\x1b[?25h\x1b[?2004l");
+    CHECK(terminal_app_cursor_keys(t) == false);
+    CHECK(terminal_cursor_visible(t) == true);
+    CHECK(terminal_bracketed_paste(t) == false);
+
+    /* Alternate screen ?1049 with implicit save/restore & no scrollback */
+    feed_str(t, "PRIM\r\n\r\n\r\n\r\n\r\nEND");
+    int sb_before = terminal_scrollback_count(t);
+    CHECK(sb_before > 0);
+    int pr = 0, pc = 0;
+    terminal_cursor_pos(t, &pr, &pc);
+
+    feed_str(t, "\x1b[?1049h");
+    CHECK(terminal_alt_screen(t) == true);
+    CHECK(terminal_scrollback_count(t) == 0);
+    CHECK(cell_cp(t, 0, 0) == 0);
+    feed_str(t, "ALT\r\n\r\n\r\n\r\n\r\nX");
+    CHECK(terminal_scrollback_count(t) == 0);
+
+    feed_str(t, "\x1b[?1049l");
+    CHECK(terminal_alt_screen(t) == false);
+    CHECK(terminal_scrollback_count(t) == sb_before);
+    CHECK(cell_cp(t, 3, 0) == 'E');
+    int pr2 = 0, pc2 = 0;
+    terminal_cursor_pos(t, &pr2, &pc2);
+    CHECK(pr == pr2 && pc == pc2);
+
+    /* Charsets: ESC ( 0 / B, ESC ) 0 + SO / SI */
+    feed_str(t, "\x1b[2J\x1b[1;1H\x1b(0" "lqkxmj" "\x1b(B" "A");
+    CHECK(cell_cp(t, 0, 0) == 0x250Cu);
+    CHECK(cell_cp(t, 0, 1) == 0x2500u);
+    CHECK(cell_cp(t, 0, 2) == 0x2510u);
+    CHECK(cell_cp(t, 0, 3) == 0x2502u);
+    CHECK(cell_cp(t, 0, 4) == 0x2514u);
+    CHECK(cell_cp(t, 0, 5) == 0x2518u);
+    CHECK(cell_cp(t, 0, 6) == 'A');
+
+    feed_str(t, "\x1b)0\x0e" "q" "\x0f" "q");
+    CHECK(cell_cp(t, 0, 7) == 0x2500u);
+    CHECK(cell_cp(t, 0, 8) == 'q');
+
+    /* Keypad & window ops safely ignored */
+    sink.reply_len = 0;
+    feed_str(t, "\x1b=\x1b>\x1b[22;0t\x1b[23;0t");
+    CHECK(sink.reply_len == 0);
+
+    /* Replies: DSR 5, DSR 6, primary DA */
+    feed_str(t, "\x1b[2;4H\x1b[5n");
+    CHECK(strcmp(sink.reply_buf, "\x1b[0n") == 0);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b[6n");
+    CHECK(strcmp(sink.reply_buf, "\x1b[2;4R") == 0);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b[c");
+    CHECK(strcmp(sink.reply_buf, "\x1b[?62;c") == 0);
+    sink.reply_len = 0;
+    feed_str(t, "\x1b[0c");
+    CHECK(strcmp(sink.reply_buf, "\x1b[?62;c") == 0);
+
+    terminal_destroy(t);
+}
+
+static void test_osc_titles_and_sanitization(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(20, 4, 10, &sink);
+
+    /* OSC 0 with BEL and Persian UTF-8 bytes inside 0x80..0x9F */
+    const char *persian = "سلام منوچهر و یوسف";
+    char osc[256];
+    snprintf(osc, sizeof(osc), "\x1b]0;%s\x07", persian);
+    feed_str(t, osc);
+    CHECK(sink.title_calls == 1);
+    CHECK(strcmp(sink.title_buf, persian) == 0);
+
+    /* OSC 2 with ST terminator and C0/DEL/UTF-8 C1 stripping */
+    feed_str(t, "\x1b]2;Hi\x01\x7f\xc2\x85\xc2\x9b" "World\x1b\\");
+    CHECK(sink.title_calls == 2);
+    CHECK(strcmp(sink.title_buf, "HiWorld") == 0);
+
+    /* OSC 1 ignored */
+    feed_str(t, "\x1b]1;Ignored\x07");
+    CHECK(sink.title_calls == 2);
+
+    /* Cap at 512 bytes without splitting multibyte UTF-8 */
+    uint8_t long_osc[800];
+    size_t pos = 0;
+    long_osc[pos++] = 0x1b;
+    long_osc[pos++] = ']';
+    long_osc[pos++] = '2';
+    long_osc[pos++] = ';';
+    /* Fill with 2-byte Persian letter 'م' (0xD9 0x85) */
+    for (int i = 0; i < 300; i++) {
+        long_osc[pos++] = 0xD9;
+        long_osc[pos++] = 0x85;
+    }
+    long_osc[pos++] = 0x07;
+    terminal_feed(t, long_osc, pos);
+    CHECK(sink.title_calls == 3);
+    CHECK(strlen(sink.title_buf) == TERM_MAX_TITLE_BYTES);
+    CHECK((uint8_t)sink.title_buf[TERM_MAX_TITLE_BYTES - 2] == 0xD9);
+    CHECK((uint8_t)sink.title_buf[TERM_MAX_TITLE_BYTES - 1] == 0x85);
+
+    terminal_destroy(t);
+}
+
+static void test_wide_combining_and_selection(void)
+{
+    Terminal *t = make_term(6, 4, 20, NULL);
+
+    /* wcwidth wrapper handles < 0 safely */
+    CHECK(terminal_char_width(0x0001u) < 0);
+    CHECK(terminal_char_width(0x007Fu) < 0);
+    CHECK(terminal_char_width(0x0085u) < 0);
+    CHECK(terminal_char_width('A') == 1);
+    CHECK(terminal_char_width(0x0301u) == 0);  /* combining acute */
+    CHECK(terminal_char_width(0x4E2Du) == 2);  /* 中 */
+
+    /* Stray combining mark ignored */
+    feed_str(t, "\xcc\x81"); /* U+0301 at col 0 */
+    CHECK(cell_cp(t, 0, 0) == 0);
+
+    /* Combining marks attach to base cell (max 2) */
+    feed_str(t, "e\xcc\x81\xcc\x82\xcc\x83");
+    CHECK(cell_cp(t, 0, 0) == 'e');
+    CHECK(cell_at(t, 0, 0)->combining[0] == 0x0301u);
+    CHECK(cell_at(t, 0, 0)->combining[1] == 0x0302u);
+
+    /* Combining mark attaches to first cell of wide char, not continuation */
+    feed_str(t, "\xe4\xb8\xad\xcc\x81"); /* 中 + U+0301 */
+    CHECK(cell_cp(t, 0, 1) == 0x4E2Du);
+    CHECK(cell_at(t, 0, 1)->width == 2);
+    CHECK(cell_at(t, 0, 1)->combining[0] == 0x0301u);
+    CHECK(cell_at(t, 0, 2)->width == 0);
+    CHECK(cell_at(t, 0, 2)->combining[0] == 0);
+
+    /* Overwriting right half of wide char clears both halves */
+    feed_str(t, "\x1b[1;3H" "X");
+    CHECK(cell_cp(t, 0, 1) == 0 && cell_at(t, 0, 1)->width == 1);
+    CHECK(cell_cp(t, 0, 2) == 'X');
+
+    /* Overwriting left half of wide char clears both halves */
+    feed_str(t, "\x1b[2;1H\xe4\xb8\xad\x1b[2;1H" "Y");
+    CHECK(cell_cp(t, 1, 0) == 'Y');
+    CHECK(cell_cp(t, 1, 1) == 0 && cell_at(t, 1, 1)->width == 1);
+
+    /* Wide char at last column wraps under DECAWM */
+    feed_str(t, "\x1b[3;6H\xe4\xb8\xad");
+    CHECK(cell_cp(t, 2, 5) == 0);
+    CHECK(terminal_screen(t)->lines[2].wrapped == true);
+    CHECK(cell_cp(t, 3, 0) == 0x4E2Du);
+    CHECK(cell_at(t, 3, 0)->width == 2);
+    CHECK(cell_at(t, 3, 1)->width == 0);
+
+    /* Deferred pending wrap (DECAWM) */
+    feed_str(t, "\x1b[2J\x1b[1;1H123456");
+    CHECK(terminal_screen(t)->pending_wrap == true);
+    CHECK(terminal_screen(t)->cursor_row == 0);
+    CHECK(terminal_screen(t)->cursor_col == 5);
+    feed_str(t, "7");
+    CHECK(terminal_screen(t)->pending_wrap == false);
+    CHECK(terminal_screen(t)->lines[0].wrapped == true);
+    CHECK(cell_cp(t, 1, 0) == '7');
+
+    /* Selection text extraction: soft-wrap joined, trailing empty trimmed, explicit space kept */
+    feed_str(t, "\x1b[3;1Hhi "); /* explicit trailing space at col 2 */
+    char *txt = terminal_extract_text(t, 0, 0, 2, 5);
+    CHECK(txt != NULL);
+    CHECK(strcmp(txt, "1234567\nhi ") == 0);
+    free(txt);
+
+    /* Selection with wide char & combining mark skips width==0 */
+    feed_str(t, "\x1b[2J\x1b[1;1He\xcc\x81\xe4\xb8\xadZ");
+    txt = terminal_extract_text(t, 0, 0, 0, 5);
+    CHECK(txt != NULL);
+    CHECK(strcmp(txt, "e\xcc\x81\xe4\xb8\xadZ") == 0);
+    free(txt);
+
+    /* Reversed selection endpoints are normalized */
+    txt = terminal_extract_text(t, 0, 3, 0, 0);
+    CHECK(txt != NULL);
+    CHECK(strcmp(txt, "e\xcc\x81\xe4\xb8\xadZ") == 0);
+    free(txt);
+
+    terminal_destroy(t);
+}
+
+static void test_scrollback_ring_and_resize(void)
+{
+    Terminal *t = make_term(6, 2, 5, NULL);
+
+    for (int i = 0; i < 12; i++) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "L%02d\r\n", i);
+        feed_str(t, buf);
+    }
+
+    /* Cap is 5; oldest retained should be L06 */
+    CHECK(terminal_scrollback_count(t) == 5);
+    const TerminalLine *oldest = terminal_get_line(t, 5, 0);
+    CHECK(oldest != NULL);
+    CHECK(oldest->cells[0].codepoint == 'L');
+    CHECK(oldest->cells[1].codepoint == '0');
+    CHECK(oldest->cells[2].codepoint == '6');
+
+    /* Resize narrower cuts a wide char cleanly at boundary */
+    feed_str(t, "\x1b[2J\x1b[1;1Haa\xe4\xb8\xad"); /* cols 0,1='a', cols 2,3=中 */
+    CHECK(terminal_resize(t, 3, 3) == true);
+    CHECK(cell_cp(t, 0, 0) == 'a');
+    CHECK(cell_cp(t, 0, 1) == 'a');
+    CHECK(cell_cp(t, 0, 2) == 0);
+    CHECK(cell_at(t, 0, 2)->width == 1);
+
+    /* Resize wider pads cleanly */
+    CHECK(terminal_resize(t, 8, 4) == true);
+    CHECK(terminal_screen(t)->columns == 8);
+    CHECK(terminal_screen(t)->rows == 4);
+    CHECK(cell_cp(t, 0, 7) == 0);
+
+    /* Dirty flag clearing */
+    terminal_clear_dirty(t);
+    for (int r = 0; r < terminal_screen(t)->rows; r++)
+        CHECK(terminal_screen(t)->lines[r].dirty == false);
+
+    uint64_t g0 = terminal_generation(t);
+    feed_str(t, "x");
+    CHECK(terminal_generation(t) > g0);
+    CHECK(terminal_screen(t)->lines[0].dirty == true);
+
+    terminal_destroy(t);
+}
+
+static bool screens_equal(const Terminal *a, const Terminal *b,
+                          const TestSink *sa, const TestSink *sb)
+{
+    const TerminalScreen *xa = terminal_screen(a);
+    const TerminalScreen *xb = terminal_screen(b);
+    if (xa->columns != xb->columns || xa->rows != xb->rows) return false;
+    if (xa->cursor_row != xb->cursor_row || xa->cursor_col != xb->cursor_col) return false;
+    if (xa->cursor_visible != xb->cursor_visible) return false;
+    if (xa->app_cursor_keys != xb->app_cursor_keys) return false;
+    if (xa->bracketed_paste != xb->bracketed_paste) return false;
+    if (xa->alt_screen != xb->alt_screen) return false;
+    if (xa->pending_wrap != xb->pending_wrap) return false;
+    if (terminal_scrollback_count(a) != terminal_scrollback_count(b)) return false;
+
+    for (int r = 0; r < xa->rows; r++) {
+        if (xa->lines[r].wrapped != xb->lines[r].wrapped) return false;
+        if (memcmp(xa->lines[r].cells, xb->lines[r].cells,
+                   (size_t)xa->columns * sizeof(TerminalCell)) != 0)
+            return false;
+    }
+
+    if (sa->reply_len != sb->reply_len) return false;
+    if (memcmp(sa->reply_buf, sb->reply_buf, sa->reply_len) != 0) return false;
+    if (sa->title_calls != sb->title_calls) return false;
+    if (strcmp(sa->title_buf, sb->title_buf) != 0) return false;
+    return true;
+}
+
+static void test_split_byte_determinism(void)
+{
+    const char *stream =
+        "\x1b]0;سلام منوچهر و یوسف\x07"
+        "\x1b[1;38:2::10:200:50;44m"
+        "Hi e\xcc\x81 \xe4\xb8\xad"
+        "\x1b[4h!\x1b[4l"
+        "Z\x1b[3b"
+        "\x1b(0lqk\x1b(B"
+        "\x1b[?2004h\x1b[?1h"
+        "\x1b[5n\x1b[6n\x1b[c"
+        "\r\n\x1b[2K\x1b]2;Done\x1b\\";
+    size_t len = strlen(stream);
+
+    TestSink ref_sink = {0};
+    Terminal *ref = make_term(12, 4, 20, &ref_sink);
+    terminal_feed(ref, (const uint8_t *)stream, len);
+
+    /* 1 byte at a time */
+    TestSink one_sink = {0};
+    Terminal *one = make_term(12, 4, 20, &one_sink);
+    for (size_t i = 0; i < len; i++)
+        terminal_feed(one, (const uint8_t *)stream + i, 1);
+    CHECK(screens_equal(ref, one, &ref_sink, &one_sink));
+    terminal_destroy(one);
+
+    /* Every 2-part split point */
+    for (size_t split = 0; split <= len; split++) {
+        TestSink s = {0};
+        Terminal *t = make_term(12, 4, 20, &s);
+        terminal_feed(t, (const uint8_t *)stream, split);
+        terminal_feed(t, (const uint8_t *)stream + split, len - split);
+        CHECK(screens_equal(ref, t, &ref_sink, &s));
+        terminal_destroy(t);
+    }
+
+    terminal_destroy(ref);
+}
+
+int main(void)
+{
+    setlocale(LC_CTYPE, "");
+
+    test_controls_and_cursor();
+    test_erase_edit_rep_irm_bce();
+    test_scrolling_and_decstbm();
+    test_sgr_colors_and_attrs();
+    test_modes_alt_screen_charsets_replies();
+    test_osc_titles_and_sanitization();
+    test_wide_combining_and_selection();
+    test_scrollback_ring_and_resize();
+    test_split_byte_determinism();
+
+    printf("test_screen: all tests passed\n");
+    return 0;
+}
