@@ -730,49 +730,7 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
         snprintf(font->configured_path, sizeof(font->configured_path), "%s", font_path_override);
         if (file_readable(font_path_override)) {
             snprintf(font->primary_path, sizeof(font->primary_path), "%s", font_path_override);
-            /* Prefer user-installed high-craft coding Nerd Fonts (JetBrainsMono, etc.) */
-    const char *home = getenv("HOME");
-    if (home && home[0] != '\0') {
-        static const FontCandidate kUserRelCandidates[] = {
-            { ".local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
-              ".local/share/fonts/JetBrainsMonoNerdFontMono-Bold.ttf",
-              ".local/share/fonts/JetBrainsMonoNerdFontMono-Italic.ttf",
-              ".local/share/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf" },
-            { ".local/share/fonts/JetBrainsMono-Regular.ttf",
-              ".local/share/fonts/JetBrainsMono-Bold.ttf",
-              ".local/share/fonts/JetBrainsMono-Italic.ttf",
-              ".local/share/fonts/JetBrainsMono-BoldItalic.ttf" },
-            { ".local/share/fonts/FiraCodeNerdFontMono-Regular.ttf",
-              ".local/share/fonts/FiraCodeNerdFontMono-Bold.ttf",
-              NULL, NULL },
-        };
-        char p_reg[1024], p_bld[1024], p_itl[1024], p_bit[1024];
-        for (size_t i = 0; i < sizeof(kUserRelCandidates) / sizeof(kUserRelCandidates[0]); i++) {
-            const FontCandidate *c = &kUserRelCandidates[i];
-            int n = snprintf(p_reg, sizeof(p_reg), "%s/%s", home, c->regular);
-            if (n > 0 && (size_t)n < sizeof(p_reg) && file_readable(p_reg)) {
-                snprintf(font->primary_path, sizeof(font->primary_path), "%s", p_reg);
-                if (c->bold) {
-                    int nb = snprintf(p_bld, sizeof(p_bld), "%s/%s", home, c->bold);
-                    if (nb > 0 && (size_t)nb < sizeof(p_bld) && file_readable(p_bld))
-                        snprintf(font->bold_path, sizeof(font->bold_path), "%s", p_bld);
-                }
-                if (c->italic) {
-                    int ni = snprintf(p_itl, sizeof(p_itl), "%s/%s", home, c->italic);
-                    if (ni > 0 && (size_t)ni < sizeof(p_itl) && file_readable(p_itl))
-                        snprintf(font->italic_path, sizeof(font->italic_path), "%s", p_itl);
-                }
-                if (c->bold_italic) {
-                    int nbi = snprintf(p_bit, sizeof(p_bit), "%s/%s", home, c->bold_italic);
-                    if (nbi > 0 && (size_t)nbi < sizeof(p_bit) && file_readable(p_bit))
-                        snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", p_bit);
-                }
-                return;
-            }
-        }
-    }
-
-    for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
+            for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
                 const FontCandidate *cand = &kPrimaryCandidates[i];
                 if (strcmp(font_path_override, cand->regular) == 0) {
                     if (file_readable(cand->bold)) snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
@@ -803,26 +761,26 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
               ".local/share/fonts/FiraCodeNerdFontMono-Bold.ttf",
               NULL, NULL },
         };
-        char p_reg[1024], p_bld[1024], p_itl[1024], p_bit[1024];
+        char p_reg[512], p_bld[512], p_itl[512], p_bit[512];
         for (size_t i = 0; i < sizeof(kUserRelCandidates) / sizeof(kUserRelCandidates[0]); i++) {
             const FontCandidate *c = &kUserRelCandidates[i];
             int n = snprintf(p_reg, sizeof(p_reg), "%s/%s", home, c->regular);
             if (n > 0 && (size_t)n < sizeof(p_reg) && file_readable(p_reg)) {
-                snprintf(font->primary_path, sizeof(font->primary_path), "%s", p_reg);
+                memcpy(font->primary_path, p_reg, (size_t)n + 1u);
                 if (c->bold) {
                     int nb = snprintf(p_bld, sizeof(p_bld), "%s/%s", home, c->bold);
                     if (nb > 0 && (size_t)nb < sizeof(p_bld) && file_readable(p_bld))
-                        snprintf(font->bold_path, sizeof(font->bold_path), "%s", p_bld);
+                        memcpy(font->bold_path, p_bld, (size_t)nb + 1u);
                 }
                 if (c->italic) {
                     int ni = snprintf(p_itl, sizeof(p_itl), "%s/%s", home, c->italic);
                     if (ni > 0 && (size_t)ni < sizeof(p_itl) && file_readable(p_itl))
-                        snprintf(font->italic_path, sizeof(font->italic_path), "%s", p_itl);
+                        memcpy(font->italic_path, p_itl, (size_t)ni + 1u);
                 }
                 if (c->bold_italic) {
                     int nbi = snprintf(p_bit, sizeof(p_bit), "%s/%s", home, c->bold_italic);
                     if (nbi > 0 && (size_t)nbi < sizeof(p_bit) && file_readable(p_bit))
-                        snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", p_bit);
+                        memcpy(font->bold_italic_path, p_bit, (size_t)nbi + 1u);
                 }
                 return;
             }
