@@ -54,10 +54,19 @@ cmake --build build-fuzz
 ./build-fuzz/fuzz_terminal -max_total_time=30
 ```
 
-### Run
+### Run & Install as Desktop App
 
 ```bash
 ./build/terminal
+```
+
+Install the Release binary, SVG icon, and desktop launcher (`Native Terminal`) for the current user:
+
+```bash
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build-release
+cmake --install build-release
+update-desktop-database "$HOME/.local/share/applications"
 ```
 
 Shortcuts: `Ctrl+Shift+C` (copy), `Ctrl+Shift+V` (paste), `Shift+PageUp`/`Shift+PageDown` or mouse wheel (scrollback), `Ctrl+C`/`Ctrl+D` (passed directly to the PTY line discipline).

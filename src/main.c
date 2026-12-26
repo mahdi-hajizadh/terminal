@@ -158,6 +158,12 @@ int main(void)
     TermPasteQueue paste = {0};
     uint8_t *drain_buf = NULL;
 
+    if (!SDL_SetAppMetadata("Native Terminal", "0.1.0",
+                            "io.github.mahdi_hajizadh.Terminal")) {
+        fprintf(stderr, "terminal: SDL_SetAppMetadata warning: %s\n", SDL_GetError());
+    }
+    (void)SDL_SetHint(SDL_HINT_APP_ID, "io.github.mahdi_hajizadh.Terminal");
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "terminal: SDL_Init failed: %s\n", SDL_GetError());
         goto cleanup;

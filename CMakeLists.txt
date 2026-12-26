@@ -104,4 +104,20 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
         ${TERMINAL_SDL_TARGETS}
         m
     )
+
+    include(GNUInstallDirs)
+    configure_file(
+        assets/io.github.mahdi_hajizadh.Terminal.desktop.in
+        ${CMAKE_CURRENT_BINARY_DIR}/io.github.mahdi_hajizadh.Terminal.desktop
+        @ONLY
+    )
+    install(TARGETS terminal
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/io.github.mahdi_hajizadh.Terminal.desktop
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications
+    )
+    install(FILES assets/io.github.mahdi_hajizadh.Terminal.svg
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps
+    )
 endif()

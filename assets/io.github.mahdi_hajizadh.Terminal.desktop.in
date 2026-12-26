@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Native Terminal
+GenericName=Terminal Emulator
+Comment=Native Linux x86-64 terminal emulator written in C17, NASM, and SDL3
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/terminal
+Icon=io.github.mahdi_hajizadh.Terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;bash;console;cli;prompt;
+StartupNotify=true
+StartupWMClass=io.github.mahdi_hajizadh.Terminal
