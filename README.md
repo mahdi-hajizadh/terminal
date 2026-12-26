@@ -1,23 +1,25 @@
 # terminal
 
-A standalone native Linux x86-64 graphical terminal emulator written in C17 with two narrow NASM assembly modules (`syscall.asm` and `scan.asm`), using SDL3, SDL3_ttf, FriBidi, HarfBuzz, libpng, and zlib.
+A standalone native Linux x86-64 graphical terminal emulator written in C17 with two narrow NASM assembly modules (`syscall.asm` and `scan.asm`), using SDL3, SDL3_ttf, FriBidi, HarfBuzz, libpng, and zlib. Also builds and installs the embeddable `libterminal.so` shared engine library with `pkg-config` (`terminal.pc`).
 
-## Features (v0.5.0)
+## Features (v0.6.0)
 
+- **Grapheme clusters (`?2027`) & full-color emoji:** Lazy bounded deduplicated grapheme store (`4096` clusters × `8` codepoints) supporting ZWJ sequences (`👨‍👩‍👧‍👦`), Regional Indicator flags (`🇮🇷`), skin tones (`👍🏽`), and VS16 width promotion (`❤️`); un-tinted `NotoColorEmoji.ttf` 256-entry RGBA texture LRU cache (`color_emoji = true`) with full UTF-8 copy via `terminal_cell_utf8()`
 - **Batched GPU glyph atlas & pixel-perfect sprites:** Single `2048x2048` RGBA32 shelf-packed glyph texture atlas rendered in one batched `SDL_RenderGeometry` call and one batched `SDL_RenderFillRects` background pass per pane; pixel-snapped geometric sprites (`sprites.c`) with zero 1px seams for Box Drawing (`U+2500..U+257F`), Block Elements (`U+2580..U+259F`), Braille (`U+2800..U+28FF`), and Powerline (`U+E0B0..U+E0B3`)
 - **Kitty Graphics Protocol:** Inline direct (`t=d`), file (`t=f`), temp-file (`t=t`, unlinked only under `/tmp/` or `$TMPDIR/` containing `tty-graphics-protocol`), and POSIX shared-memory (`t=s`, `shm_open`/`shm_unlink`) transfers with `S`/`O` offset/size slicing, RGB (`f=24`), RGBA (`f=32`), PNG (`f=100`, `libpng`), zlib compression (`o=z`), chunked multi-APC transfers (`m=1`/`m=0`), `a=t`/`T`/`p`/`d`/`q` actions, source sub-rectangle cropping (`x`/`y`/`w`/`h`), z-index layering, scrollback pruning, strict `4096x4096` / `16 MiB` payload / `64 MiB` LRU memory / `1024` placement caps, and live Inspector telemetry
 - **Kitty Keyboard Protocol:** Per-screen 8-entry flag stack (`CSI > flags u`, `< n u`, `? u`, `= flags ; mode u`) with disambiguated key encoding (`CSI codepoint ; mods u`)
-- **Multi-tab & split panes with desktop polish:** Up to 16 tabs with a binary split tree per tab, crisp active/inactive borders, mouse drag-resize split dividers (`EW`/`NS` resize cursors, clamped `0.15..0.85`), configurable tab bar (`auto`/`always`/`never`) with `+` new-tab button, `×` close button, middle-click close, and horizontal drag-to-reorder tabs, plus a themed right-click context menu (`Copy`, `Paste`, `Split Right`, `Split Down`, `New Tab`, `Search`, `Cycle Theme`, `Clear Scrollback`, `Inspector`, `Close Pane`)
-- **Built-in Terminal Inspector (`Ctrl+Shift+I`):** Semi-transparent live HUD panel showing active pane grid, scrollback, cursor, terminal modes (`DECCKM`, `DECTCEM`, `ALT`, `BP`, `MOUSE`, `SGR`, `FOCUS`, `SYNC`, `REV`, `KITTY_KBD`), CWD, exit code, theme/font/DPI scale, GPU atlas usage, Kitty graphics counts/memory, and bell status
-- **Zero-config shell integration & CWD inheritance:** Automatic Bash (`bash-init.sh` via `--rcfile`) and Zsh (`zsh/.zshrc` via `ZDOTDIR` + `TERMINAL_ORIG_ZDOTDIR`) integration preserving user startup files, plus installed `fish.fish` for Fish; `OSC 7` URL-decoded CWD tracking (with `/proc/<pgrp>/cwd` fallback) inherited by new tabs and splits; `TERM_PROGRAM=terminal`, `TERM_PROGRAM_VERSION=0.5.0`, prompt jumping (`Ctrl+Shift+Up`/`Down`), and running-command close confirmation (`confirm_close_running`)
+- **Smart mouse selection & plain-text URL auto-detection:** Double-click word selection (`url_word_bounds_at_col()`, atomic wide chars, Persian/ZWNJ/CJK/paths), triple-click logical-line selection across soft wraps, `Alt+Drag` rectangular block selection (`terminal_extract_rect()`), and automatic plain-text URL detection (`detect_urls = true`, `http://`, `https://`, `file://`, `mailto:`, balanced parens & trailing punctuation trimming) with hover underline + `Ctrl+Click` via safe double-fork `execvp("xdg-open")`
+- **Multi-tab, split panes, pane zoom & multi-window:** Up to 16 tabs with a binary split tree per tab, mouse drag-resize split dividers (`0.15..0.85`), `Ctrl+Shift+Enter` split pane zoom/maximize (`[ZOOM]` badge, context menu entry, preserves split tree ratios), `Ctrl+Shift+N` new OS window (`/proc/self/exe` + double-fork preserving CWD), configurable tab bar (`auto`/`always`/`never`) with `+`/`×`/middle-click/drag-reorder, and themed right-click context menu (11 actions)
+- **Desktop notifications (`OSC 9`/`777`) & progress bar (`OSC 9;4`):** Control-stripped, capped notifications via rate-limited (1000 ms) double-fork `notify-send --` (`desktop_notifications = true`) and a crisp 3 px top-edge pane progress bar (normal/error/paused/animated indeterminate)
+- **Ghostty-style CLI:** `-e`/`--command`, `-d`/`--working-directory`, `-t`/`--title`, `-c`/`--config-file`, `--theme`, `--font-size`, `--opacity`, `--list-themes`/`+list-themes`, `--show-config`/`+show-config`, `--validate-config`/`+validate-config`, `-h`/`--help`, `-v`/`--version`; direct `exec_argv` execution via async-signal-safe PATH lookup without an intermediate shell
+- **Built-in Terminal Inspector (`Ctrl+Shift+I`):** Semi-transparent live HUD panel showing active pane grid, scrollback, cursor, modes (`DECCKM`, `DECTCEM`, `ALT`, `BP`, `MOUSE`, `SGR`, `FOCUS`, `SYNC`, `REV`, `KITTY_KBD`, `GRAPHEME(?2027)`, `DECSLRM(?69)`), `Progress` state, CWD, exit code, theme/font/DPI scale, GPU atlas usage, Kitty graphics counts/memory, and bell status
+- **Zero-config shell integration & CWD inheritance:** Automatic Bash (`bash-init.sh` via `--rcfile`), Zsh (`zsh/.zshrc` via `ZDOTDIR` + `TERMINAL_ORIG_ZDOTDIR`), and Fish (`fish/vendor_conf.d/terminal-shell-integration.fish` via `XDG_DATA_DIRS`) integration preserving user startup files; `OSC 7` URL-decoded CWD tracking (with `/proc/<pgrp>/cwd` fallback) inherited by new tabs/splits/windows; `TERM_PROGRAM=terminal`, `TERM_PROGRAM_VERSION=0.6.0`, prompt jumping (`Ctrl+Shift+Up`/`Down`), and running-command close confirmation (`confirm_close_running`)
 - **Persian / Arabic BiDi & programming ligatures:** FriBidi logical/visual reordering (`v2l`/`l2v` bijective maps, zero-overhead fast path on pure LTR/ASCII/CJK lines, atomic wide-char pairs), HarfBuzz shaping via SDL3_ttf (`TTF_SetFontDirection`), dedicated `NotoNaskhArabic` faces with fallback, shaped Persian tab titles, visual cursor mapping, BiDi-aware selection copy, and LTR programming operator ligatures (`bidi_analyze_line_ex`, configurable via `ligatures = true`)
-- **OSC 8 hyperlinks, OSC 10/11/12 & OSC 4 colors, OSC 52 clipboard & OSC 133:** Clickable sanitized hyperlinks (`http://`, `https://`, `file://`, `mailto:`, `Ctrl+Click` via safe `fork`+`execvp("xdg-open")`), dynamic default (`OSC 10/11/12`) and palette (`OSC 4;idx;?`) color queries synced with theme cycling, and write-only default OSC 52 clipboard (1 MiB Base64 cap)
-- **In-terminal scrollback search:** `Ctrl+Shift+F` overlay bar with `Enter`/`Shift+Enter` navigation, match counter, and visible match highlighting across scrollback + live screen
-- **Primary screen reflow:** Unwraps/re-wraps soft-wrapped lines across resizes without phantom spaces, preserves wide-char boundaries (safe down to `1x1`), tracks cursor and saved cursor slots, keeps alternate screen (`?1049`) non-reflowing
-- **Expanded VT / XTerm protocol:** `DECRQM` (`CSI ? Ps $ p`, `CSI Ps $ p`), `CSI 18 t` text-area size query, `DECSCNM` (`?5` reverse video), visual bell flash (`bell_visual`, monotonic `BEL` counter), `DECSCUSR`, programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS`, `DECSTR`, `DECALN`, `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION`, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026`), SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough, undercurl & colored underlines (`SGR 4:0..5`, `58`/`59`), and 16/256/24-bit RGB colors
-- **SSE2 hot-path scanner:** `terminal_scan_ascii` speeds up printable-ASCII runs >= 16 bytes by 3.5x–8.0x over scalar C at `-O2` (see [docs/ABI.md](docs/ABI.md))
-- **Configuration, custom keybinds & 15 themes:** XDG `config.ini` with 15 built-in themes (`charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`, `kanagawa`, `everforest`, `ayu-dark`, `monokai-pro`, `github-dark`), live `Ctrl+Alt+T` theme cycling, Ghostty-style `keybind = ...` remapping & `noop` unbinding (up to 64 rules), `window_width`/`window_height`, `tab_bar_style`, `bell_visual`, per-color `#RRGGBB` overrides, window `opacity`, `bold_is_bright`, safe clamping, and live reload (`Ctrl+Shift+R`)
-- **Native POSIX PTY & paste safety:** Non-blocking `poll()` + `eventfd()` I/O thread per pane with bounded 256 KiB ring buffers, wakeup coalescing, 0% idle CPU (blink off and no active visual bell), paste control-byte stripping, bracketed paste (`?2004`), and multi-line unbracketed paste confirmation
+- **Expanded VT / XTerm protocol:** `XTGETTCAP` (`DCS + q`), `DECSLRM` (`?69` left/right margins), `DECRQM` (`CSI ? Ps $ p`, `CSI Ps $ p`), `CSI 18 t`, `DECSCNM` (`?5`), visual bell flash (`bell_visual`, monotonic `BEL` counter), `DECSCUSR`, programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS`, `DECSTR`, `DECALN`, `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION`, mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026`), `OSC 4`/`8`/`10`/`11`/`12`/`52`/`133`, SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough, undercurl & colored underlines (`SGR 4:0..5`, `58`/`59`), and 16/256/24-bit RGB colors
+- **SSE2 hot-path scanner & verified throughput:** `terminal_scan_ascii` speeds up printable-ASCII runs >= 16 bytes by 3.4x–7.1x over scalar C at `-O2`; full engine throughput (`bench_throughput`) hits ~82.4 MiB/s plain ASCII, ~123.8 MiB/s dense TrueColor SGR, and ~11.8 ms 10k-line reflow (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md))
+- **Embeddable `libterminal.so`:** PIC-clean shared engine library (`libterminal.so.0.6.0`, `SONAME libterminal.so.0`, zero `TEXTREL`, `GNU_STACK RW`) installed with `include/terminal/*.h` and `pkgconfig/terminal.pc`
+- **Configuration, custom keybinds & 15 themes:** XDG `config.ini` with 15 built-in themes (`charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`, `kanagawa`, `everforest`, `ayu-dark`, `monokai-pro`, `github-dark`), live `Ctrl+Alt+T` theme cycling, Ghostty-style `keybind = ...` remapping & `noop` unbinding (up to 64 rules), `window_width`/`window_height`, `tab_bar_style`, `bell_visual`, `desktop_notifications`, `detect_urls`, `color_emoji`, per-color `#RRGGBB` overrides, window `opacity`, `bold_is_bright`, safe clamping, and live reload (`Ctrl+Shift+R`)
+- **Native POSIX PTY & paste safety:** Non-blocking `poll()` + `eventfd()` I/O thread per pane with bounded 256 KiB ring buffers, wakeup coalescing, 0% idle CPU (blink/visual bell/indeterminate progress inactive), paste control-byte stripping, bracketed paste (`?2004`), and multi-line unbracketed paste confirmation
 
 ## Dependencies (Ubuntu 26.04 x86-64)
 
@@ -26,7 +28,7 @@ A standalone native Linux x86-64 graphical terminal emulator written in C17 with
 - CMake 3.25+, Ninja, and `pkg-config`
 - `libsdl3-dev` (3.x — never SDL2) and `libsdl3-ttf-dev`
 - `libharfbuzz-dev`, `libfribidi-dev`, `libpng-dev`, and `zlib1g-dev`
-- Installed monospace font (e.g. DejaVu Sans Mono, Noto Sans Mono, Ubuntu Mono, or Liberation Mono); recommended Arabic/Persian font (`NotoNaskhArabic-Regular.ttf` / `NotoNaskhArabic-Bold.ttf`) and CJK/symbol fallbacks
+- Installed monospace font (e.g. DejaVu Sans Mono, Noto Sans Mono, Ubuntu Mono, or Liberation Mono); recommended `NotoColorEmoji.ttf` and `NotoNaskhArabic-Regular.ttf` / `NotoNaskhArabic-Bold.ttf`
 
 ## Build & Test
 
@@ -38,20 +40,23 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Runs all 10 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `graphics`, `config`, `pty`, and `sprites`.
+Runs all 12 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `graphics`, `url`, `config`, `cli`, `pty`, and `sprites`.
 
-Verify the stack is non-executable (`RW`, not `RWE`):
+Verify non-executable stack (`RW`) and zero text relocations on `libterminal.so`:
 
 ```bash
 readelf -lW build/terminal | grep GNU_STACK
+readelf -lW build/libterminal.so.0.6.0 | grep GNU_STACK
+readelf -d build/libterminal.so.0.6.0 | grep TEXTREL  # empty
 ```
 
-### Release (`-O2`) & Scanner Benchmark
+### Release (`-O2`) & Benchmarks
 
 ```bash
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build-release
 ctest --test-dir build-release --output-on-failure
+./build-release/bench_throughput
 ./build-release/bench_scan
 ```
 
@@ -63,24 +68,26 @@ cmake --build build-fuzz
 ./build-fuzz/fuzz_terminal -max_total_time=30
 ```
 
-### Run & Install as Desktop App
+### CLI Usage
 
 ```bash
-./build-release/terminal
+terminal --help
+terminal --version
+terminal --list-themes                  # alias: +list-themes
+terminal --show-config                  # alias: +show-config
+terminal --validate-config              # alias: +validate-config
+terminal --theme dracula --opacity 0.92 --font-size 14 -d ~/src -t "Dev"
+terminal -e htop                        # passes remaining args verbatim (no shell)
 ```
 
-Install the Release binary, SVG icon, desktop launcher (`Native Terminal`), and shell-integration scripts (`bash.sh`, `bash-init.sh`, `fish.fish`, `zsh/.zshrc`) for the current user:
+### Run & Install as Desktop App + `libterminal`
 
 ```bash
 cmake --install build-release
 update-desktop-database "$HOME/.local/share/applications"
 ```
 
-Shell integration (`OSC 133` + `OSC 7`) is enabled automatically for Bash and Zsh with zero configuration while preserving `/etc/bash.bashrc`, `~/.bashrc`, and your existing `${ZDOTDIR:-$HOME}/.zshrc`. For Fish, source the installed script from `~/.config/fish/config.fish`:
-
-```fish
-test -f "$HOME/.local/share/terminal/shell-integration/fish.fish"; and source "$HOME/.local/share/terminal/shell-integration/fish.fish"
-```
+Installs `~/.local/bin/terminal`, `libterminal.so*`, `include/terminal/*.h`, `lib/pkgconfig/terminal.pc`, desktop launcher, SVG icon, and shell-integration files for Bash (`bash.sh`, `bash-init.sh`), Zsh (`zsh/.zshrc`), and Fish (`fish/vendor_conf.d/terminal-shell-integration.fish` plus legacy `fish.fish`). Shell integration (`OSC 133` + `OSC 7`) is enabled automatically with zero configuration for Bash, Zsh, and Fish while preserving user startup files.
 
 ## Keyboard & Mouse Shortcuts
 
@@ -89,34 +96,35 @@ test -f "$HOME/.local/share/terminal/shell-integration/fish.fish"; and source "$
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection / paste clipboard |
 | `Ctrl+Shift+F` | Toggle scrollback search bar (`Enter` next, `Shift+Enter` prev, `Esc` close) |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to previous / next OSC 133 prompt |
-| `Ctrl+Shift+T` | New tab |
-| `Ctrl+Shift+D` | Split pane vertically |
-| `Ctrl+Shift+E` | Split pane horizontally |
+| `Ctrl+Shift+T` / `Ctrl+Shift+N` | New tab / new OS window |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split pane vertically / horizontally |
+| `Ctrl+Shift+Enter` | Toggle split pane zoom / maximize |
 | `Ctrl+Shift+W` | Close active pane (exits when last pane closes; prompts if command running) |
 | `Ctrl+Shift+I` | Toggle live Terminal Inspector HUD |
 | `Ctrl+Alt+T` | Cycle built-in theme (15 presets; syncs `OSC 10/11/12` & `OSC 4`) |
-| `Ctrl+Shift+R` | Hot-reload `config.ini` |
+| `Ctrl+Shift+R` | Hot-reload `config.ini` (respects `--config-file`) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Alt+1` .. `Alt+9` | Switch to tab 1–9 |
 | `Alt+Left` / `Right` / `Up` / `Down` | Move focus between split panes |
 | `Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset font size |
 | `Shift+PageUp` / `Shift+PageDown` or wheel | Scroll scrollback history |
+| Double-click / triple-click | Select word (atomic wide chars) / select logical wrapped line |
+| `Alt+Drag` | Rectangular / block column selection |
 | Drag split divider | Resize split pane ratio (`0.15..0.85`) |
 | Drag tab / click `+` or `×` / middle-click tab | Reorder tabs / new tab / close tab |
-| Right-click (hold `Shift` when mouse tracking is active) | Open context menu |
-| `Ctrl+Click` | Open hovered OSC 8 hyperlink via `xdg-open` |
+| Right-click (hold `Shift` when mouse tracking is active) | Open context menu (11 actions incl. `Zoom Pane`) |
+| `Ctrl+Click` | Open hovered OSC 8 hyperlink or plain-text URL via `xdg-open` |
 | `Shift` + mouse click/drag/wheel | Bypass app mouse reporting (`?9`/`?1000`/`?1002`/`?1003`) for local selection/scroll |
 | `Ctrl+C` / `Ctrl+D` | Passed directly to the active PTY line discipline |
 
 ## Configuration (`config.ini`)
 
-Loaded on startup (and on `Ctrl+Shift+R`) from `$XDG_CONFIG_HOME/terminal/config.ini` if set, otherwise `$HOME/.config/terminal/config.ini`. A missing file silently falls back to defaults.
+Loaded on startup (and on `Ctrl+Shift+R`) from `--config-file`, else `$XDG_CONFIG_HOME/terminal/config.ini`, else `$HOME/.config/terminal/config.ini`. Inspect the active resolved config anytime with `terminal --show-config`.
 
 - Comments begin with `#` or `;` (inline comments require preceding whitespace so `#RRGGBB` values stay intact).
 - `[sections]` are supported for organization.
 - Built-in `theme` presets (case-insensitive, 15 total): `charcoal` (default), `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`, `kanagawa`, `everforest`, `ayu-dark`, `monokai-pro`, `github-dark`.
-- Keys parsed after `theme = ...` override individual `#RRGGBB` colors from the selected preset.
-- Multiple `keybind = <mods>+<key>=<action>` lines are supported (up to 64 rules, later rules override earlier ones). Supported modifiers: `ctrl`, `shift`, `alt`, `super`. Actions include `new_tab`, `close_pane`, `split_right`, `split_down`, `next_tab`, `prev_tab`, `focus_left`/`right`/`up`/`down`, `copy`, `paste`, `search`, `prompt_prev`/`next`, `zoom_in`/`out`/`reset`, `reload_config`, `toggle_inspector`, `cycle_theme`, `clear_scrollback`, `reset_terminal`, and `noop`/`unbind`/`ignore` to disable a default shortcut.
+- Multiple `keybind = <mods>+<key>=<action>` lines are supported (up to 64 rules, later rules override earlier ones). Actions include `new_tab`, `new_window`, `close_pane`, `split_right`, `split_down`, `zoom_pane`, `next_tab`, `prev_tab`, `focus_left`/`right`/`up`/`down`, `copy`, `paste`, `search`, `prompt_prev`/`next`, `zoom_in`/`out`/`reset`, `reload_config`, `toggle_inspector`, `cycle_theme`, `clear_scrollback`, `reset_terminal`, and `noop`/`unbind`/`ignore`.
 
 ```ini
 [general]
@@ -130,6 +138,9 @@ confirm_close_running = true       # prompt before closing a running command
 osc52_write = true                 # allow OSC 52 clipboard writes (max 1 MiB)
 osc52_read = false                 # secure default: disable OSC 52 reads
 bell_visual = true                 # subtle 120ms visual bell tint flash
+desktop_notifications = true       # OSC 9 / 777 via rate-limited notify-send
+detect_urls = true                 # plain-text URL hover/Ctrl+Click detection
+color_emoji = true                 # full-color NotoColorEmoji rendering
 
 [appearance]
 # font_path = /path/to/font.ttf    # optional monospace override (empty = auto-discover)
@@ -158,22 +169,20 @@ theme = charcoal
 # color0 = #282C34                 # color0..color15 ANSI palette overrides
 
 # [keybinds]
-# keybind = ctrl+shift+i=toggle_inspector
-# keybind = ctrl+alt+t=cycle_theme
+# keybind = ctrl+shift+enter=zoom_pane
+# keybind = ctrl+shift+n=new_window
 # keybind = ctrl+shift+w=noop      # unbind default shortcut
 ```
 
-Booleans accept `true`/`false`, `yes`/`no`, or `1`/`0`. Invalid values and unknown keys are safely ignored without crashing.
-
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — layering, GPU atlas, sprites, Kitty graphics, BiDi/ligature pipeline, multi-pane lifecycle, threading, PTY lifecycle, security model
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — supported DEC ANSI / XTerm / Kitty sequences, OSC 8/10/11/12/52/133, reflow behavior, and known gaps
-- [docs/ABI.md](docs/ABI.md) — System V AMD64 & syscall ABI notes, SSE2 algorithm, `-O2` benchmark results
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — layering, `libterminal.so`, GPU atlas, color emoji, sprites, Kitty graphics, BiDi/ligature pipeline, multi-pane/zoom lifecycle, threading, PTY lifecycle, security model
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — supported DEC ANSI / XTerm / Kitty sequences, `?2027` grapheme clusters, `XTGETTCAP`, `DECSLRM`, `OSC 7/8/9/10/11/12/52/133/777`, reflow behavior, and known gaps
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Release `-O2` end-to-end throughput (`bench_throughput`) and SSE2 scanner microbenchmark (`bench_scan`) results
+- [docs/ABI.md](docs/ABI.md) — System V AMD64 & syscall ABI notes and SSE2 `terminal_scan_ascii` algorithm
 
-## Known Limitations (v0.5.0)
+## Known Limitations (v0.6.0)
 
-- Fish shell integration script (`fish.fish`) is installed but not auto-injected on spawn; source it from `~/.config/fish/config.fish`.
 - No Sixel graphics, audible bell, or GUI settings panel (configured via `config.ini` + `Ctrl+Shift+R`).
 
 ## License

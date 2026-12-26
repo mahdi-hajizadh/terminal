@@ -31,6 +31,7 @@ typedef struct {
     const char *working_dir;
     bool shell_integration;
     const char *integration_dir;
+    const char *const *exec_argv;
 } TerminalPtySpawnOpts;
 
 /* --------------------------------------------------------------------------
@@ -48,17 +49,26 @@ typedef struct {
  * Returns a live TerminalPty handle on success, or NULL on failure. */
 TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno);
 
-/* Extended spawn with working directory inheritance and optional zero-config
- * shell integration (Bash/Zsh).
+/* Extended spawn with working directory inheritance, optional direct command
+ * execution, and optional zero-config shell integration (Bash/Zsh/Fish).
  *
- * If opts->shell_path is NULL/empty, uses $SHELL when executable, else
- * "/bin/bash".
+ * If opts->exec_argv is non-NULL and opts->exec_argv[0] is non-empty, executes
+ * opts->exec_argv directly (with PATH lookup when exec_argv[0] has no '/')
+ * without invoking an intermediate shell or shell-integration rcfile.
+ *
+ * Otherwise, if opts->shell_path is NULL/empty, uses $SHELL when executable,
+ * else "/bin/bash".
  * If opts->working_dir is non-empty and chdir() succeeds, starts there;
  * otherwise falls back to $HOME, else keeps current working directory.
- * If opts->shell_integration is true and opts->integration_dir exists:
+ * If opts->shell_integration is true and opts->exec_argv is NULL and
+ * opts->integration_dir exists:
  *   - bash: invokes `bash --rcfile <integration_dir>/bash-init.sh` if present.
  *   - zsh:  sets ZDOTDIR=<integration_dir>/zsh (saving prior ZDOTDIR in
  *           TERMINAL_ORIG_ZDOTDIR) if <integration_dir>/zsh/.zshrc is present.
+ *   - fish: prepends <integration_dir>/fish to XDG_DATA_DIRS (defaulting the
+ *           existing value to /usr/local/share:/usr/share when unset) if
+ *           <integration_dir>/fish/vendor_conf.d/terminal-shell-integration.fish
+ *           is present.
  *
  * out_errno: optional; receives errno on failure.
  * Returns a live TerminalPty handle on success, or NULL on failure. */

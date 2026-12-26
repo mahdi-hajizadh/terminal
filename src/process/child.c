@@ -59,6 +59,118 @@ static int has_prefix_eq(const char *entry, const char *key, size_t key_len)
     return entry[key_len] == '=';
 }
 
+static size_t cstr_len(const char *s)
+{
+    size_t n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static int has_slash(const char *s)
+{
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] == '/') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *find_env_value(char *const envp[], const char *key, size_t key_len)
+{
+    if (envp == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        if (has_prefix_eq(envp[i], key, key_len)) {
+            return envp[i] + key_len + 1;
+        }
+    }
+    return NULL;
+}
+
+/* Async-signal-safe PATH lookup matching execvp semantics while passing the
+ * explicit envp array (preserving TERM, COLORTERM, TERM_PROGRAM, etc.). */
+static int execvpe_safe(const char *exec_path,
+                        char *const argv[],
+                        char *const envp[])
+{
+    if (exec_path == NULL || exec_path[0] == '\0') {
+        return ENOENT;
+    }
+
+    if (has_slash(exec_path)) {
+        execve(exec_path, argv, envp);
+        return errno;
+    }
+
+    const char *path_val = find_env_value(envp, "PATH", 4);
+    if (path_val == NULL || path_val[0] == '\0') {
+        path_val = "/bin:/usr/bin";
+    }
+
+    size_t cmd_len = cstr_len(exec_path);
+    int saw_eacces = 0;
+    int saw_enametoolong = 0;
+    char candidate[4096];
+
+    const char *p = path_val;
+    for (;;) {
+        const char *colon = p;
+        while (*colon != '\0' && *colon != ':') {
+            colon++;
+        }
+
+        const char *dir = p;
+        size_t dir_len = (size_t)(colon - p);
+        if (dir_len == 0) {
+            dir = ".";
+            dir_len = 1;
+        }
+
+        int need_slash = (dir[dir_len - 1] != '/');
+        size_t total = dir_len + (size_t)need_slash + cmd_len + 1u;
+        if (total > sizeof(candidate)) {
+            saw_enametoolong = 1;
+        } else {
+            size_t pos = 0;
+            for (size_t i = 0; i < dir_len; i++) {
+                candidate[pos++] = dir[i];
+            }
+            if (need_slash) {
+                candidate[pos++] = '/';
+            }
+            for (size_t i = 0; i < cmd_len; i++) {
+                candidate[pos++] = exec_path[i];
+            }
+            candidate[pos] = '\0';
+
+            execve(candidate, argv, envp);
+            int err = errno;
+            if (err == EACCES) {
+                saw_eacces = 1;
+            } else if (err != ENOENT && err != ENOTDIR && err != ESTALE) {
+                return err;
+            }
+        }
+
+        if (*colon == '\0') {
+            break;
+        }
+        p = colon + 1;
+    }
+
+    if (saw_eacces) {
+        return EACCES;
+    }
+    if (saw_enametoolong) {
+        return ENAMETOOLONG;
+    }
+    return ENOENT;
+}
+
 void terminal_child_exec(const char *slave_name,
                          const char *exec_path,
                          char *const argv[],
@@ -130,7 +242,7 @@ void terminal_child_exec(const char *slave_name,
     /* Inject TERM_PROGRAM and TERM_PROGRAM_VERSION using a stack-allocated
      * pointer array (strictly async-signal-safe, zero heap allocation). */
     static char term_program_entry[] = "TERM_PROGRAM=terminal";
-    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.5.0";
+    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.6.0";
     char *merged_env[2048];
     size_t out = 0;
     int overflow = 0;
@@ -157,6 +269,6 @@ void terminal_child_exec(const char *slave_name,
         exec_envp = merged_env;
     }
 
-    execve(exec_path, argv, exec_envp);
-    write_errno_and_exit(err_fd, errno);
+    int err = execvpe_safe(exec_path, argv, exec_envp);
+    write_errno_and_exit(err_fd, err);
 }

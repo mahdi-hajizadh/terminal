@@ -276,6 +276,7 @@ TermPane *workspace_split_active(TermWorkspace *ws, TermSplitDir dir, TermPane *
 
     tab->pane_count++;
     tab->active_pane = new_pane;
+    tab->zoomed_pane = NULL;
     return new_pane;
 }
 
@@ -354,6 +355,9 @@ bool workspace_close_pane(TermWorkspace *ws,
         tab->active_pane = next_leaf ? next_leaf->pane : NULL;
     }
     tab->pane_count--;
+    if (tab->zoomed_pane == pane || tab->pane_count <= 1) {
+        tab->zoomed_pane = NULL;
+    }
 
     if (destroy_cb) {
         destroy_cb(pane, user);
@@ -452,15 +456,41 @@ void workspace_focus_pane(TermWorkspace *ws, TermPane *pane)
         if (find_leaf(ws->tabs[i].root, pane)) {
             ws->active_tab = i;
             ws->tabs[i].active_pane = pane;
+            if (ws->tabs[i].zoomed_pane && ws->tabs[i].zoomed_pane != pane) {
+                ws->tabs[i].zoomed_pane = NULL;
+            }
             return;
         }
     }
 }
 
+bool workspace_toggle_zoom(TermWorkspace *ws)
+{
+    TermTab *tab = workspace_active_tab(ws);
+    if (!tab || !tab->active_pane) {
+        return false;
+    }
+    if (tab->zoomed_pane) {
+        tab->zoomed_pane = NULL;
+        return true;
+    }
+    if (tab->pane_count <= 1) {
+        return false;
+    }
+    tab->zoomed_pane = tab->active_pane;
+    return true;
+}
+
+bool workspace_is_zoomed(const TermWorkspace *ws)
+{
+    const TermTab *tab = workspace_active_tab_const(ws);
+    return tab && tab->zoomed_pane != NULL && tab->pane_count > 1;
+}
+
 bool workspace_focus_direction(TermWorkspace *ws, int dx, int dy)
 {
     TermTab *tab = workspace_active_tab(ws);
-    if (!tab || tab->pane_count <= 1 || !tab->active_pane) {
+    if (!tab || tab->pane_count <= 1 || !tab->active_pane || tab->zoomed_pane) {
         return false;
     }
 
@@ -528,6 +558,13 @@ TermPane *workspace_pane_at_pixel(TermWorkspace *ws, int px_x, int px_y)
     if (!tab || !tab->root) {
         return NULL;
     }
+    if (tab->zoomed_pane && tab->pane_count > 1) {
+        SDL_Rect r = tab->zoomed_pane->px_rect;
+        if (px_x >= r.x && px_x < r.x + r.w && px_y >= r.y && px_y < r.y + r.h) {
+            return tab->zoomed_pane;
+        }
+        return NULL;
+    }
     return pane_at_subtree(tab->root, px_x, px_y);
 }
 
@@ -551,7 +588,7 @@ bool layout_hit_divider(TermTab *tab,
                         TermLayoutNode **out_node,
                         bool *out_is_vertical)
 {
-    if (!tab || !tab->root || tab->pane_count <= 1) {
+    if (!tab || !tab->root || tab->pane_count <= 1 || tab->zoomed_pane) {
         return false;
     }
     return hit_divider_subtree(tab->root, px, py, out_node, out_is_vertical);
@@ -803,6 +840,16 @@ void workspace_compute_layout(TermWorkspace *ws,
             body.h = 1;
         }
         layout_subtree(tab->root, body, gap_px, grab_half_px, font, pad_x_px, pad_y_px);
+        if (tab->zoomed_pane) {
+            if (tab->pane_count <= 1) {
+                tab->zoomed_pane = NULL;
+            } else {
+                SDL_Rect zbody = { 0, body_y, body_w, body_h };
+                tab->zoomed_pane->px_rect = zbody;
+                window_compute_grid_in_rect(zbody, font, pad_x_px, pad_y_px,
+                                            &tab->zoomed_pane->cols, &tab->zoomed_pane->rows);
+            }
+        }
     }
 }
 
@@ -849,7 +896,7 @@ void workspace_destroy(TermWorkspace *ws, TermPaneDestroyFn destroy_cb, void *us
 
 static bool menu_has_separator_before(int index)
 {
-    return index == 2 || index == 5 || index == 9;
+    return index == 2 || index == 6 || index == 10;
 }
 
 SDL_Rect context_menu_item_rect(const TermContextMenu *menu, int index)

@@ -627,6 +627,8 @@ static bool parse_keybind_action(const char *s, size_t len, TermKeybindAction *o
         { "zoom_in",          TERM_KB_ZOOM_IN },
         { "zoom_out",         TERM_KB_ZOOM_OUT },
         { "zoom_reset",       TERM_KB_ZOOM_RESET },
+        { "zoom_pane",        TERM_KB_ZOOM_PANE },
+        { "new_window",       TERM_KB_NEW_WINDOW },
         { "reload_config",    TERM_KB_RELOAD_CONFIG },
         { "toggle_inspector", TERM_KB_TOGGLE_INSPECTOR },
         { "inspector",        TERM_KB_TOGGLE_INSPECTOR },
@@ -756,6 +758,166 @@ static bool parse_keybind(const char *val, size_t val_len, TermKeybind *out)
     return true;
 }
 
+static const char *keybind_action_name(TermKeybindAction action)
+{
+    switch (action) {
+    case TERM_KB_NEW_TAB:          return "new_tab";
+    case TERM_KB_CLOSE_PANE:       return "close_pane";
+    case TERM_KB_SPLIT_RIGHT:      return "split_right";
+    case TERM_KB_SPLIT_DOWN:       return "split_down";
+    case TERM_KB_NEXT_TAB:         return "next_tab";
+    case TERM_KB_PREV_TAB:         return "prev_tab";
+    case TERM_KB_FOCUS_LEFT:       return "focus_left";
+    case TERM_KB_FOCUS_RIGHT:      return "focus_right";
+    case TERM_KB_FOCUS_UP:         return "focus_up";
+    case TERM_KB_FOCUS_DOWN:       return "focus_down";
+    case TERM_KB_COPY:             return "copy";
+    case TERM_KB_PASTE:            return "paste";
+    case TERM_KB_SEARCH:           return "search";
+    case TERM_KB_PROMPT_PREV:      return "prompt_prev";
+    case TERM_KB_PROMPT_NEXT:      return "prompt_next";
+    case TERM_KB_ZOOM_IN:          return "zoom_in";
+    case TERM_KB_ZOOM_OUT:         return "zoom_out";
+    case TERM_KB_ZOOM_RESET:       return "zoom_reset";
+    case TERM_KB_ZOOM_PANE:        return "zoom_pane";
+    case TERM_KB_NEW_WINDOW:       return "new_window";
+    case TERM_KB_RELOAD_CONFIG:    return "reload_config";
+    case TERM_KB_TOGGLE_INSPECTOR: return "toggle_inspector";
+    case TERM_KB_CYCLE_THEME:      return "cycle_theme";
+    case TERM_KB_CLEAR_SCROLLBACK: return "clear_scrollback";
+    case TERM_KB_RESET_TERMINAL:   return "reset_terminal";
+    case TERM_KB_NOOP:             return "noop";
+    case TERM_KB_NONE:
+    default:
+        return NULL;
+    }
+}
+
+static const char *cursor_style_name(int style)
+{
+    switch (style) {
+    case TERM_CFG_CURSOR_UNDERLINE: return "underline";
+    case TERM_CFG_CURSOR_BAR:       return "bar";
+    case TERM_CFG_CURSOR_BLOCK:
+    default:                        return "block";
+    }
+}
+
+static const char *tab_bar_style_name(int style)
+{
+    switch (style) {
+    case TERM_TAB_BAR_ALWAYS: return "always";
+    case TERM_TAB_BAR_NEVER:  return "never";
+    case TERM_TAB_BAR_AUTO:
+    default:                  return "auto";
+    }
+}
+
+static void print_ini_string(FILE *out, const char *key, const char *val)
+{
+    if (!val || val[0] == '\0') {
+        return;
+    }
+    bool needs_quote = false;
+    bool has_double = false;
+    for (const char *p = val; *p != '\0'; p++) {
+        if (*p == '"') {
+            has_double = true;
+            needs_quote = true;
+        } else if (*p == '\'' || *p == ' ' || *p == '\t' || *p == '#' || *p == ';') {
+            needs_quote = true;
+        }
+    }
+    if (needs_quote) {
+        char q = has_double ? '\'' : '"';
+        fprintf(out, "%s = %c%s%c\n", key, q, val, q);
+    } else {
+        fprintf(out, "%s = %s\n", key, val);
+    }
+}
+
+void config_list_themes(FILE *out)
+{
+    if (!out) {
+        return;
+    }
+    for (size_t i = 0; i < kThemeCount; i++) {
+        fprintf(out, "%s\n", kThemes[i].name);
+    }
+}
+
+void config_print_effective(const TerminalAppConfig *cfg, FILE *out)
+{
+    if (!cfg || !out) {
+        return;
+    }
+
+    fprintf(out, "[general]\n");
+    print_ini_string(out, "shell", cfg->shell);
+    fprintf(out, "scrollback_lines = %d\n", cfg->scrollback_lines);
+    fprintf(out, "bidi_enabled = %s\n", cfg->bidi_enabled ? "true" : "false");
+    fprintf(out, "ligatures = %s\n", cfg->ligatures ? "true" : "false");
+    fprintf(out, "confirm_multiline_paste = %s\n",
+            cfg->confirm_multiline_paste ? "true" : "false");
+    fprintf(out, "osc52_write = %s\n", cfg->osc52_write ? "true" : "false");
+    fprintf(out, "osc52_read = %s\n", cfg->osc52_read ? "true" : "false");
+    fprintf(out, "shell_integration = %s\n", cfg->shell_integration ? "true" : "false");
+    fprintf(out, "confirm_close_running = %s\n",
+            cfg->confirm_close_running ? "true" : "false");
+    fprintf(out, "desktop_notifications = %s\n",
+            cfg->desktop_notifications ? "true" : "false");
+    fprintf(out, "detect_urls = %s\n", cfg->detect_urls ? "true" : "false");
+    fprintf(out, "bold_is_bright = %s\n", cfg->bold_is_bright ? "true" : "false");
+    fprintf(out, "bell_visual = %s\n", cfg->bell_visual ? "true" : "false");
+
+    fprintf(out, "\n[appearance]\n");
+    print_ini_string(out, "font_path", cfg->font_path);
+    fprintf(out, "font_size = %.6g\n", (double)cfg->font_size);
+    fprintf(out, "color_emoji = %s\n", cfg->color_emoji ? "true" : "false");
+    fprintf(out, "window_width = %d\n", cfg->window_width);
+    fprintf(out, "window_height = %d\n", cfg->window_height);
+    fprintf(out, "tab_bar_style = %s\n", tab_bar_style_name(cfg->tab_bar_style));
+    fprintf(out, "opacity = %.6g\n", (double)cfg->opacity);
+    fprintf(out, "padding_x = %d\n", cfg->padding_x);
+    fprintf(out, "padding_y = %d\n", cfg->padding_y);
+    fprintf(out, "cursor_style = %s\n", cursor_style_name(cfg->cursor_style));
+    fprintf(out, "cursor_blink = %s\n", cfg->cursor_blink ? "true" : "false");
+
+    fprintf(out, "\n[keybinds]\n");
+    int count = cfg->keybind_count;
+    if (count > TERM_CFG_MAX_KEYBINDS) {
+        count = TERM_CFG_MAX_KEYBINDS;
+    }
+    for (int i = 0; i < count; i++) {
+        const TermKeybind *kb = &cfg->keybinds[i];
+        const char *action = keybind_action_name(kb->action);
+        if (!action || kb->key[0] == '\0') {
+            continue;
+        }
+        fprintf(out, "keybind = ");
+        if (kb->mods & TERM_MOD_CTRL)  fprintf(out, "ctrl+");
+        if (kb->mods & TERM_MOD_SHIFT) fprintf(out, "shift+");
+        if (kb->mods & TERM_MOD_ALT)   fprintf(out, "alt+");
+        if (kb->mods & TERM_MOD_SUPER) fprintf(out, "super+");
+        fprintf(out, "%s=%s\n", kb->key, action);
+    }
+
+    fprintf(out, "\n[colors]\n");
+    print_ini_string(out, "theme", cfg->theme);
+    fprintf(out, "background = #%06X\n", cfg->bg & 0xFFFFFFu);
+    fprintf(out, "foreground = #%06X\n", cfg->fg & 0xFFFFFFu);
+    fprintf(out, "cursor = #%06X\n", cfg->cursor & 0xFFFFFFu);
+    fprintf(out, "selection = #%06X\n", cfg->selection & 0xFFFFFFu);
+    fprintf(out, "accent = #%06X\n", cfg->accent & 0xFFFFFFu);
+    fprintf(out, "tab_bg = #%06X\n", cfg->tab_bg & 0xFFFFFFu);
+    fprintf(out, "tab_active_bg = #%06X\n", cfg->tab_active_bg & 0xFFFFFFu);
+    fprintf(out, "pane_border = #%06X\n", cfg->pane_border & 0xFFFFFFu);
+    fprintf(out, "pane_active_border = #%06X\n", cfg->pane_active_border & 0xFFFFFFu);
+    for (int i = 0; i < 16; i++) {
+        fprintf(out, "color%d = #%06X\n", i, cfg->palette[i] & 0xFFFFFFu);
+    }
+}
+
 const char *config_next_theme_name(const char *current)
 {
     if (!current || current[0] == '\0') {
@@ -847,6 +1009,9 @@ void config_init_defaults(TerminalAppConfig *cfg)
     cfg->confirm_close_running = true;
     cfg->bold_is_bright = false;
     cfg->bell_visual = true;
+    cfg->desktop_notifications = true;
+    cfg->detect_urls = true;
+    cfg->color_emoji = true;
     cfg->tab_bar_style = TERM_TAB_BAR_AUTO;
     cfg->window_width = TERM_CFG_DEFAULT_WINDOW_WIDTH;
     cfg->window_height = TERM_CFG_DEFAULT_WINDOW_HEIGHT;
@@ -957,6 +1122,18 @@ static void apply_kv(TerminalAppConfig *cfg,
     }
     if (slice_ieq(key, key_len, "bell_visual")) {
         (void)parse_bool(val, val_len, &cfg->bell_visual);
+        return;
+    }
+    if (slice_ieq(key, key_len, "desktop_notifications")) {
+        (void)parse_bool(val, val_len, &cfg->desktop_notifications);
+        return;
+    }
+    if (slice_ieq(key, key_len, "detect_urls")) {
+        (void)parse_bool(val, val_len, &cfg->detect_urls);
+        return;
+    }
+    if (slice_ieq(key, key_len, "color_emoji")) {
+        (void)parse_bool(val, val_len, &cfg->color_emoji);
         return;
     }
     if (slice_ieq(key, key_len, "tab_bar_style")) {
@@ -1249,12 +1426,21 @@ bool config_write_example(const char *path)
         "# Flash pane subtly on terminal BEL (0x07)\n"
         "bell_visual = true\n"
         "\n"
+        "# Allow OSC 9 / OSC 777 desktop notifications\n"
+        "desktop_notifications = true\n"
+        "\n"
+        "# Auto-detect plain-text URLs (https://, http://, file://, mailto:)\n"
+        "detect_urls = true\n"
+        "\n"
         "[appearance]\n"
         "# Optional monospace font file path override (empty = auto-discover)\n"
         "# font_path = /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\n"
         "\n"
         "# Font size in points (6.0..72.0)\n"
         "font_size = 15.0\n"
+        "\n"
+        "# Render emoji in full color using NotoColorEmoji\n"
+        "color_emoji = true\n"
         "\n"
         "# Initial window dimensions in pixels (320..3840 x 200..2160)\n"
         "window_width = 920\n"
@@ -1280,11 +1466,14 @@ bool config_write_example(const char *path)
         "# Modifiers: ctrl, shift, alt, super\n"
         "# Actions: new_tab, close_pane, split_right, split_down, next_tab, prev_tab,\n"
         "#   focus_left, focus_right, focus_up, focus_down, copy, paste, search,\n"
-        "#   prompt_prev, prompt_next, zoom_in, zoom_out, zoom_reset, reload_config,\n"
-        "#   toggle_inspector, cycle_theme, clear_scrollback, reset_terminal, noop\n"
+        "#   prompt_prev, prompt_next, zoom_in, zoom_out, zoom_reset, zoom_pane,\n"
+        "#   new_window, reload_config, toggle_inspector, cycle_theme,\n"
+        "#   clear_scrollback, reset_terminal, noop\n"
         "# Use noop to explicitly unbind a built-in shortcut:\n"
         "# keybind = ctrl+shift+t=new_tab\n"
+        "# keybind = ctrl+shift+n=new_window\n"
         "# keybind = ctrl+shift+d=split_right\n"
+        "# keybind = ctrl+shift+enter=zoom_pane\n"
         "# keybind = ctrl+shift+i=toggle_inspector\n"
         "# keybind = ctrl+alt+t=cycle_theme\n"
         "# keybind = ctrl+shift+w=noop\n"

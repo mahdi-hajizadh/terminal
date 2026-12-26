@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: libterminal
+Description: Standalone C17/NASM terminal emulator core engine library
+Version: @PROJECT_VERSION@
+Requires.private: harfbuzz fribidi libpng zlib
+Libs: -L${libdir} -lterminal
+Cflags: -I${includedir}

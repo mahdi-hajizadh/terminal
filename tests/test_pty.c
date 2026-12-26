@@ -479,7 +479,7 @@ static void test_spawn_ex_working_dir_and_cwd(void)
     send_all(io, cmd);
 
     char needle[700];
-    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.5.0__", expected);
+    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.6.0__", expected);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
 
     /* Verify pty_child_cwd tracks cd changes live */
@@ -662,6 +662,220 @@ static void test_spawn_ex_zsh_shell_integration(void)
     printf("PASS: test_spawn_ex_zsh_shell_integration\n");
 }
 
+static void test_spawn_ex_exec_argv(void)
+{
+    /* 1. Direct absolute path execution */
+    const char *echo_argv[] = {"/bin/echo", "hello-exec", NULL};
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = "/nonexistent/should-be-ignored",
+        .working_dir = NULL,
+        .shell_integration = true,
+        .integration_dir = find_integration_dir(),
+        .exec_argv = echo_argv,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[4096];
+    size_t out_len = 0;
+    out[0] = '\0';
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "hello-exec",
+                          5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 2. PATH lookup without leading '/' */
+    const char *printf_argv[] = {"printf", "%s", "custom", NULL};
+    opts.exec_argv = printf_argv;
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    out_len = 0;
+    out[0] = '\0';
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "custom",
+                          5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 3. Preserves TERM/COLORTERM/TERM_PROGRAM/TERM_PROGRAM_VERSION/working_dir */
+    char wd_tmpl[] = "/tmp/term_pty_exec_wd_XXXXXX";
+    char *tmp_wd = mkdtemp(wd_tmpl);
+    CHECK(tmp_wd != NULL);
+    char *expected_wd = realpath(tmp_wd, NULL);
+    CHECK(expected_wd != NULL);
+
+    const char *env_argv[] = {
+        "/bin/sh", "-c",
+        "printf '__T=%s__C=%s__P=%s__V=%s__D=%s__\\n' \"$TERM\" \"$COLORTERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\" \"$(pwd)\"",
+        NULL
+    };
+    opts.exec_argv = env_argv;
+    opts.working_dir = expected_wd;
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char needle[768];
+    snprintf(needle, sizeof(needle),
+             "__T=xterm-256color__C=truecolor__P=terminal__V=0.6.0__D=%s__",
+             expected_wd);
+    out_len = 0;
+    out[0] = '\0';
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle,
+                          5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 4. Nonexistent command reports ENOENT */
+    const char *bad_argv[] = {"definitely_nonexistent_cmd_xyz_99999", NULL};
+    opts.exec_argv = bad_argv;
+    err = 0;
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty == NULL);
+    CHECK(err == ENOENT);
+
+    free(expected_wd);
+    CHECK(rmdir(tmp_wd) == 0);
+    printf("PASS: test_spawn_ex_exec_argv\n");
+}
+
+static void test_spawn_ex_fish_xdg_data_dirs(void)
+{
+    const char *int_dir = find_integration_dir();
+    char *abs_int_dir = realpath(int_dir, NULL);
+    CHECK(abs_int_dir != NULL);
+
+    char expected_fish_dir[1024];
+    snprintf(expected_fish_dir, sizeof(expected_fish_dir), "%s/fish", abs_int_dir);
+
+    /* Create mock executable named 'fish' to verify XDG_DATA_DIRS injection
+     * even when fish is not installed on the host. */
+    char bin_tmpl[] = "/tmp/term_pty_fishbin_XXXXXX";
+    char *tmp_bin = mkdtemp(bin_tmpl);
+    CHECK(tmp_bin != NULL);
+
+    char mock_fish[512];
+    snprintf(mock_fish, sizeof(mock_fish), "%s/fish", tmp_bin);
+    write_text_file(mock_fish,
+                    "#!/bin/sh\n"
+                    "printf '__XDG=%s__VER=%s__\\n' \"${XDG_DATA_DIRS:-UNSET}\" \"$TERM_PROGRAM_VERSION\"\n");
+    CHECK(chmod(mock_fish, 0755) == 0);
+
+    const char *orig_xdg = getenv("XDG_DATA_DIRS");
+    char *saved_xdg = (orig_xdg != NULL) ? strdup(orig_xdg) : NULL;
+
+    /* Case A: XDG_DATA_DIRS unset -> defaults existing to /usr/local/share:/usr/share */
+    CHECK(unsetenv("XDG_DATA_DIRS") == 0);
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = mock_fish,
+        .working_dir = NULL,
+        .shell_integration = true,
+        .integration_dir = int_dir,
+        .exec_argv = NULL,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[4096];
+    size_t out_len = 0;
+    out[0] = '\0';
+    char needle[1400];
+    snprintf(needle, sizeof(needle),
+             "__XDG=%s:/usr/local/share:/usr/share__VER=0.6.0__",
+             expected_fish_dir);
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Case B: XDG_DATA_DIRS already set -> prepends <abs_int_dir>/fish */
+    CHECK(setenv("XDG_DATA_DIRS", "/custom/data:/opt/share", 1) == 0);
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    out_len = 0;
+    out[0] = '\0';
+    snprintf(needle, sizeof(needle),
+             "__XDG=%s:/custom/data:/opt/share__VER=0.6.0__",
+             expected_fish_dir);
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Case C: real fish interactive auto-load check if installed */
+    const char *fish_path = NULL;
+    if (access("/usr/bin/fish", X_OK) == 0) {
+        fish_path = "/usr/bin/fish";
+    } else if (access("/bin/fish", X_OK) == 0) {
+        fish_path = "/bin/fish";
+    }
+    if (fish_path != NULL) {
+        char wd_tmpl[] = "/tmp/term_pty_fish_wd_XXXXXX";
+        char *tmp_wd = mkdtemp(wd_tmpl);
+        CHECK(tmp_wd != NULL);
+
+        opts.shell_path = fish_path;
+        opts.working_dir = tmp_wd;
+        pty = pty_spawn_ex(&opts, &err);
+        CHECK(pty != NULL);
+        io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+        CHECK(io != NULL);
+
+        char fish_out[65536];
+        size_t fish_len = 0;
+        fish_out[0] = '\0';
+        CHECK(wait_for_substr(io, fish_out, sizeof(fish_out), &fish_len,
+                              "\033]133;A\033\\", 5000, NULL));
+        CHECK(strstr(fish_out, "\033]7;file://") != NULL);
+
+        send_all(io, "\x04");
+        wait_for_eof(io, 5000);
+        io_thread_stop_and_join(io);
+        status = pty_close_and_reap(pty, 1000);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(rmdir(tmp_wd) == 0);
+        printf("PASS: test_spawn_ex_fish_xdg_data_dirs (mock + real fish)\n");
+    } else {
+        printf("PASS: test_spawn_ex_fish_xdg_data_dirs (mock verified; fish not installed)\n");
+    }
+
+    if (saved_xdg != NULL) {
+        CHECK(setenv("XDG_DATA_DIRS", saved_xdg, 1) == 0);
+        free(saved_xdg);
+    } else {
+        unsetenv("XDG_DATA_DIRS");
+    }
+    free(abs_int_dir);
+    CHECK(unlink(mock_fish) == 0);
+    CHECK(rmdir(tmp_bin) == 0);
+}
+
 int main(void)
 {
     /* Match parent process policy: ignore SIGPIPE in parent, child resets it. */
@@ -678,6 +892,8 @@ int main(void)
     test_spawn_ex_working_dir_and_cwd();
     test_spawn_ex_bash_shell_integration();
     test_spawn_ex_zsh_shell_integration();
+    test_spawn_ex_exec_argv();
+    test_spawn_ex_fish_xdg_data_dirs();
 
     /* NULL-safety smoke checks */
     io_thread_stop_and_join(NULL);

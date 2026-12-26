@@ -23,6 +23,20 @@ typedef struct {
     uint8_t active_gl;  /* 0 = G0, 1 = G1 */
 } ScreenSavedCursor;
 
+#define TERM_GRAPHEME_BUCKETS (TERM_MAX_GRAPHEMES * 2u)
+
+typedef struct {
+    uint32_t cps[TERM_MAX_GRAPHEME_CPS];
+    uint8_t  len;
+} GraphemeEntry;
+
+typedef struct {
+    GraphemeEntry entries[TERM_MAX_GRAPHEMES];
+    uint16_t      buckets[TERM_GRAPHEME_BUCKETS]; /* 0 = empty, else entry_idx + 1 */
+    uint16_t      count;
+    uint16_t      next_evict;
+} GraphemeTable;
+
 /* One screen buffer (primary or alternate).
  * Primary optionally owns a circular scrollback ring; alternate has none. */
 typedef struct {
@@ -32,9 +46,15 @@ typedef struct {
     int cursor_col;
     bool pending_wrap;
     bool has_base_cell; /* true immediately after writing a base cell */
+    bool pending_zwj;   /* true after U+200D ZWJ attached to preceding base cell */
     int scroll_top;     /* 0-based inclusive */
     int scroll_bottom;  /* 0-based inclusive */
+    int margin_left;    /* 0-based inclusive (DECSLRM ?69) */
+    int margin_right;   /* 0-based inclusive (DECSLRM ?69) */
     TerminalLine *lines;
+
+    /* Shared grapheme cluster table owned by Terminal (may be NULL until used). */
+    GraphemeTable **graphemes_ptr;
 
     /* Scrollback ring (only used on primary screen; cap == 0 on alt) */
     TerminalLine *sb_lines;
@@ -92,10 +112,23 @@ void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
 /* Read-only line lookup by absolute index [0, sb_count + rows - 1]. */
 const TerminalLine *screen_get_abs_line(const ScreenBuffer *sb, int abs_row);
 
+/* Grapheme table lifecycle */
+void grapheme_table_destroy(GraphemeTable *gt);
+void grapheme_table_clear(GraphemeTable *gt);
+
+/* Encodes a cell's full UTF-8 text (grapheme cluster or codepoint + combining[2]). */
+size_t screen_cell_utf8(const GraphemeTable *gt, const TerminalCell *cell,
+                        char *out, size_t cap);
+
 /* Selection text extraction helper. */
 char *screen_extract_text(const ScreenBuffer *sb,
                           int start_row, int start_col,
                           int end_row, int end_col);
+
+/* Rectangular/block selection extraction helper. */
+char *screen_extract_rect(const ScreenBuffer *sb,
+                          int start_abs_row, int start_col,
+                          int end_abs_row, int end_col);
 
 /* Scrollback + live screen search helper. */
 size_t screen_search(const ScreenBuffer *sb,

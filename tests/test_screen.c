@@ -22,7 +22,18 @@ typedef struct {
     char clip_buf[8192];
     size_t clip_len;
     int clip_calls;
+    char notify_title[512];
+    char notify_body[1024];
+    int notify_calls;
 } TestSink;
+
+static void sink_notify(void *user, const char *title, const char *body)
+{
+    TestSink *s = user;
+    s->notify_calls++;
+    snprintf(s->notify_title, sizeof(s->notify_title), "%s", title ? title : "");
+    snprintf(s->notify_body, sizeof(s->notify_body), "%s", body ? body : "");
+}
 
 static void sink_clip(void *user, const char *utf8_text, size_t len)
 {
@@ -65,6 +76,7 @@ static Terminal *make_term(int cols, int rows, int sb, TestSink *sink)
         .reply = sink ? sink_reply : NULL,
         .title = sink ? sink_title : NULL,
         .clipboard_write = sink ? sink_clip : NULL,
+        .notify = sink ? sink_notify : NULL,
         .user = sink,
     };
     Terminal *t = terminal_create(&cfg);
@@ -1158,6 +1170,244 @@ static void test_v05_features(void)
     terminal_destroy(t);
 }
 
+static void test_v06_features(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(24, 6, 50, &sink);
+
+    /* 1. Grapheme cluster mode (?2027) & DECRQM */
+    CHECK(terminal_grapheme_mode(t) == false);
+    CHECK(terminal_screen(t)->grapheme_mode == false);
+    check_decrqm(t, &sink, "\x1b[?2027$p", "\x1b[?2027;2$y");
+    feed_str(t, "\x1b[?2027h");
+    CHECK(terminal_grapheme_mode(t) == true);
+    CHECK(terminal_screen(t)->grapheme_mode == true);
+    check_decrqm(t, &sink, "\x1b[?2027$p", "\x1b[?2027;1$y");
+
+    /* ZWJ family emoji 👨‍👩‍👧‍👦 (7 codepoints, 1 2-cell wide cluster) */
+    const char *family = "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d"
+                         "\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6";
+    const char *flag_ir = "\xf0\x9f\x87\xae\xf0\x9f\x87\xb7"; /* 🇮🇷 */
+    const char *flag_us = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8"; /* 🇺🇸 */
+    const char *thumbs_tone = "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd"; /* 👍🏽 */
+    const char *heart_vs16 = "\xe2\x9d\xa4\xef\xb8\x8f"; /* ❤️ */
+
+    feed_str(t, family);
+    feed_str(t, flag_ir);
+    feed_str(t, flag_us);
+    feed_str(t, thumbs_tone);
+    feed_str(t, heart_vs16);
+    feed_str(t, "Z");
+
+    /* Check widths and grapheme IDs */
+    const TerminalCell *c_fam = cell_at(t, 0, 0);
+    CHECK(c_fam->grapheme_id != 0 && c_fam->width == 2 && cell_at(t, 0, 1)->width == 0);
+    const TerminalCell *c_ir = cell_at(t, 0, 2);
+    CHECK(c_ir->grapheme_id != 0 && c_ir->width == 2 && cell_at(t, 0, 3)->width == 0);
+    const TerminalCell *c_us = cell_at(t, 0, 4);
+    CHECK(c_us->grapheme_id != 0 && c_us->width == 2 && cell_at(t, 0, 5)->width == 0);
+    CHECK(c_ir->grapheme_id != c_us->grapheme_id);
+    const TerminalCell *c_thumb = cell_at(t, 0, 6);
+    CHECK(c_thumb->grapheme_id != 0 && c_thumb->width == 2 && cell_at(t, 0, 7)->width == 0);
+    const TerminalCell *c_heart = cell_at(t, 0, 8);
+    CHECK(c_heart->grapheme_id != 0 && c_heart->width == 2 && cell_at(t, 0, 9)->width == 0);
+    CHECK(cell_cp(t, 0, 10) == 'Z');
+
+    /* terminal_cell_utf8 round-trip + small buffer truncation safety */
+    char ubuf[64];
+    size_t n = terminal_cell_utf8(t, c_fam, ubuf, sizeof(ubuf));
+    CHECK(n == strlen(family) && strcmp(ubuf, family) == 0);
+    n = terminal_cell_utf8(t, c_ir, ubuf, sizeof(ubuf));
+    CHECK(n == strlen(flag_ir) && strcmp(ubuf, flag_ir) == 0);
+    n = terminal_cell_utf8(t, c_thumb, ubuf, sizeof(ubuf));
+    CHECK(n == strlen(thumbs_tone) && strcmp(ubuf, thumbs_tone) == 0);
+    n = terminal_cell_utf8(t, c_heart, ubuf, sizeof(ubuf));
+    CHECK(n == strlen(heart_vs16) && strcmp(ubuf, heart_vs16) == 0);
+    /* Truncated buffer keeps valid UTF-8 and NUL-terminates */
+    char tiny[6];
+    n = terminal_cell_utf8(t, c_fam, tiny, sizeof(tiny));
+    CHECK(n == strlen(family) && strlen(tiny) == 4 &&
+          memcmp(tiny, "\xf0\x9f\x91\xa8", 4) == 0);
+
+    /* Deduplication: feeding same family again reuses same grapheme_id */
+    feed_str(t, family);
+    CHECK(cell_at(t, 0, 11)->grapheme_id == c_fam->grapheme_id);
+
+    /* terminal_extract_text round-trips all clusters */
+    char *txt = terminal_extract_text(t, 0, 0, 0, 12);
+    CHECK(txt != NULL);
+    char exp_row[256];
+    snprintf(exp_row, sizeof(exp_row), "%s%s%s%s%sZ%s",
+             family, flag_ir, flag_us, thumbs_tone, heart_vs16, family);
+    CHECK(strcmp(txt, exp_row) == 0);
+    free(txt);
+
+    /* Bounded grapheme table stress (>4096 truly distinct clusters triggers eviction + rebuild) */
+    for (int i = 0; i < (int)TERM_MAX_GRAPHEMES + 64; i++) {
+        char seq[64];
+        char c0 = (char)('A' + (i / (26 * 26)) % 26);
+        char c1 = (char)('A' + (i / 26) % 26);
+        char c2 = (char)('a' + i % 26);
+        snprintf(seq, sizeof(seq),
+                 "\x1b[2;1H\xf0\x9f\x91\xa8\xe2\x80\x8d%c\xe2\x80\x8d%c\xe2\x80\x8d%c",
+                 c0, c1, c2);
+        feed_str(t, seq);
+    }
+    /* Verify table still works after eviction, then clear on RIS */
+    feed_str(t, "\x1b[3;1H");
+    feed_str(t, family);
+    CHECK(cell_at(t, 2, 0)->grapheme_id != 0);
+    n = terminal_cell_utf8(t, cell_at(t, 2, 0), ubuf, sizeof(ubuf));
+    CHECK(n == strlen(family) && strcmp(ubuf, family) == 0);
+    feed_str(t, "\x1b" "c");
+    CHECK(terminal_grapheme_mode(t) == false);
+
+    /* 2. XTGETTCAP (DCS + q) */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    /* Query TN (544e), RGB (524742), Tc (5463), colors (636f6c6f7273), unknown ZZ (5a5a) */
+    feed_str(t, "\x1bP+q544e;524742;5463;636f6c6f7273;5a5a\x1b\\");
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r544e=787465726d2d323536636f6c6f72\x1b\\") != NULL); /* xterm-256color */
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r524742=31\x1b\\") != NULL); /* 1 */
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r5463=31\x1b\\") != NULL);   /* 1 */
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r636f6c6f7273=323536\x1b\\") != NULL); /* 256 */
+    CHECK(strstr(sink.reply_buf, "\x1bP0+r5a5a\x1b\\") != NULL); /* unknown */
+
+    /* Query Smulx, Setulc, Sync, Su */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1bP+q536d756c78;536574756c63;53796e63;5375\x1b\\");
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r536d756c78=1b5b343a25703125646d\x1b\\") != NULL);
+    /* Verify Setulc decodes to exact terminfo string */
+    CHECK(strstr(sink.reply_buf,
+                 "\x1bP1+r536574756c63="
+                 "1b5b35383a323a3a257031257b36353533367d252f25643a"
+                 "257031257b3235367d252f257b3235357d252625643a"
+                 "257031257b3235357d25262564253b6d\x1b\\") != NULL);
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r53796e63=1b5b3f3230323668\x1b\\") != NULL);
+    CHECK(strstr(sink.reply_buf, "\x1bP1+r5375=31\x1b\\") != NULL);
+
+    /* 3. DECSLRM (?69) vs SCOSC (CSI s) */
+    CHECK(terminal_screen(t)->declrm_mode == false);
+    check_decrqm(t, &sink, "\x1b[?69$p", "\x1b[?69;2$y");
+    /* With ?69 off, CSI s saves cursor */
+    feed_str(t, "\x1b[3;8H\x1b[s\x1b[1;1H\x1b[u");
+    int r = -1, c = -1;
+    terminal_cursor_pos(t, &r, &c);
+    CHECK(r == 2 && c == 7);
+
+    /* Enable ?69, set margins cols 3..7 (0-based 2..6), test wrap, CR, scrolling, ICH/DCH, DECOM */
+    feed_str(t, "\x1b[2J\x1b[1;1H");
+    feed_str(t, "XX12345YY\r\nXXabcdeYY\r\nXXfghijYY\r\n");
+    feed_str(t, "\x1b[?69h");
+    CHECK(terminal_screen(t)->declrm_mode == true);
+    check_decrqm(t, &sink, "\x1b[?69$p", "\x1b[?69;1$y");
+    feed_str(t, "\x1b[3;7s"); /* cols 3..7 (0-based 2..6) */
+    terminal_cursor_pos(t, &r, &c);
+    CHECK(r == 0 && c == 0);
+
+    /* DECOM homes to (scroll_top, margin_left) */
+    feed_str(t, "\x1b[?6h");
+    terminal_cursor_pos(t, &r, &c);
+    CHECK(r == 0 && c == 2);
+    feed_str(t, "MNOPQR"); /* wraps at col 6 back to col 2 on row 1 */
+    CHECK(cell_cp(t, 0, 0) == 'X' && cell_cp(t, 0, 1) == 'X');
+    CHECK(cell_cp(t, 0, 2) == 'M' && cell_cp(t, 0, 6) == 'Q');
+    CHECK(cell_cp(t, 0, 7) == 'Y' && cell_cp(t, 0, 8) == 'Y');
+    CHECK(cell_cp(t, 1, 2) == 'R');
+
+    /* CR returns to margin_left (col 2) */
+    feed_str(t, "\r");
+    terminal_cursor_pos(t, &r, &c);
+    CHECK(c == 2);
+
+    /* ICH/DCH respect right margin */
+    feed_str(t, "\x1b[1;1H\x1b[1@"); /* insert blank at col 2 */
+    CHECK(cell_cp(t, 0, 2) == 0 && cell_cp(t, 0, 3) == 'M' && cell_cp(t, 0, 6) == 'P');
+    CHECK(cell_cp(t, 0, 7) == 'Y'); /* outside margin untouched */
+    feed_str(t, "\x1b[1P"); /* delete at col 2 */
+    CHECK(cell_cp(t, 0, 2) == 'M' && cell_cp(t, 0, 6) == 0 && cell_cp(t, 0, 7) == 'Y');
+
+    /* SU inside horizontal margins leaves outside cols untouched */
+    feed_str(t, "\x1b[1S");
+    CHECK(cell_cp(t, 0, 0) == 'X' && cell_cp(t, 0, 7) == 'Y');
+    CHECK(cell_cp(t, 0, 2) == 'R'); /* scrolled up from row 1 col 2 */
+
+    /* DSR 6 with DECOM + DECSLRM reports margin-relative row & col */
+    feed_str(t, "\x1b[1;2H"); /* margin-relative (1,2) -> abs (0,3) */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[6n");
+    CHECK(strcmp(sink.reply_buf, "\x1b[1;2R") == 0);
+
+    /* Disabling ?69 resets margins */
+    feed_str(t, "\x1b[?6l\x1b[?69l");
+    CHECK(terminal_screen(t)->declrm_mode == false);
+    check_decrqm(t, &sink, "\x1b[?69$p", "\x1b[?69;2$y");
+
+    /* 4. OSC 9 / OSC 777 notifications (with control strip & caps) */
+    sink.notify_calls = 0;
+    feed_str(t, "\x1b]9;Build\x07"); /* BEL terminator */
+    CHECK(sink.notify_calls == 1);
+    CHECK(strcmp(sink.notify_title, "") == 0);
+    CHECK(strcmp(sink.notify_body, "Build") == 0);
+
+    feed_str(t, "\x1b]777;notify;My\x01Title\xc2\x85;Hello\x7fWorld\x1b\\");
+    CHECK(sink.notify_calls == 2);
+    CHECK(strcmp(sink.notify_title, "MyTitle") == 0);
+    CHECK(strcmp(sink.notify_body, "HelloWorld") == 0);
+
+    /* Title capped at 256B, body capped at 512B */
+    {
+        char big[1024];
+        size_t pos = 0;
+        memcpy(big, "\x1b]777;notify;", 13);
+        pos = 13;
+        memset(big + pos, 'T', 300); pos += 300;
+        big[pos++] = ';';
+        memset(big + pos, 'B', 600); pos += 600;
+        big[pos++] = 0x07;
+        terminal_feed(t, (const uint8_t *)big, pos);
+        CHECK(sink.notify_calls == 3);
+        CHECK(strlen(sink.notify_title) == 256u);
+        CHECK(strlen(sink.notify_body) == 512u);
+    }
+
+    /* 5. OSC 9;4 progress bar (state/pct clamping & state 0 clear) */
+    uint8_t pstate = 99, ppct = 99;
+    terminal_progress(t, &pstate, &ppct);
+    CHECK(pstate == TERM_PROGRESS_NONE && ppct == 0);
+
+    feed_str(t, "\x1b]9;4;1;65\x07");
+    terminal_progress(t, &pstate, &ppct);
+    CHECK(pstate == TERM_PROGRESS_NORMAL && ppct == 65);
+    CHECK(terminal_screen(t)->progress_state == TERM_PROGRESS_NORMAL);
+    CHECK(terminal_screen(t)->progress_pct == 65);
+
+    feed_str(t, "\x1b]9;4;99;250\x1b\\"); /* clamped to 4, 100 */
+    terminal_progress(t, &pstate, &ppct);
+    CHECK(pstate == TERM_PROGRESS_PAUSED && ppct == 100);
+
+    feed_str(t, "\x1b]9;4;0;80\x07"); /* state 0 clears pct to 0 */
+    terminal_progress(t, &pstate, &ppct);
+    CHECK(pstate == TERM_PROGRESS_NONE && ppct == 0);
+
+    /* 6. terminal_extract_rect (block selection across lines + emoji + reversed endpoints) */
+    feed_str(t, "\x1b" "c");
+    feed_str(t, "0123456789\r\n");
+    feed_str(t, "ab" "\xf0\x9f\x87\xae\xf0\x9f\x87\xb7" "efgh\r\n"); /* ab🇮🇷efgh */
+    feed_str(t, "AB\r\n"); /* shorter row: trailing empty cells trimmed */
+    feed_str(t, "wxyz012345");
+    char *rect = terminal_extract_rect(t, 3, 5, 0, 2); /* reversed rows & cols -> cols 2..5, rows 0..3 */
+    CHECK(rect != NULL);
+    char exp_rect[128];
+    snprintf(exp_rect, sizeof(exp_rect), "2345\n%sef\n\nyz01", flag_ir);
+    CHECK(strcmp(rect, exp_rect) == 0);
+    free(rect);
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -1174,6 +1424,7 @@ int main(void)
     test_v02_protocol_and_modes();
     test_v04_features();
     test_v05_features();
+    test_v06_features();
 
     printf("test_screen: all tests passed\n");
     return 0;

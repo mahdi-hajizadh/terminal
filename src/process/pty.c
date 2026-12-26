@@ -48,20 +48,61 @@ static const char *path_basename(const char *path)
     return (slash != NULL && slash[1] != '\0') ? (slash + 1) : path;
 }
 
-static void free_envp(char **envp)
+static void free_str_array(char **arr)
 {
-    if (envp == NULL) {
+    if (arr == NULL) {
         return;
     }
-    for (size_t i = 0; envp[i] != NULL; i++) {
-        free(envp[i]);
+    for (size_t i = 0; arr[i] != NULL; i++) {
+        free(arr[i]);
     }
-    free(envp);
+    free(arr);
 }
 
 static bool has_env_key(const char *entry, const char *key, size_t key_len)
 {
     return strncmp(entry, key, key_len) == 0 && entry[key_len] == '=';
+}
+
+static bool colon_list_contains(const char *list, const char *dir)
+{
+    if (list == NULL || dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    size_t dlen = strlen(dir);
+    const char *p = list;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+        if (len == dlen && memcmp(p, dir, dlen) == 0) {
+            return true;
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
+static char *prepend_xdg_data_dir(const char *existing, const char *dir)
+{
+    const char *base = (existing != NULL && existing[0] != '\0')
+                           ? existing
+                           : "/usr/local/share:/usr/share";
+    if (colon_list_contains(base, dir)) {
+        return strdup(base);
+    }
+    size_t dlen = strlen(dir);
+    size_t blen = strlen(base);
+    char *out = malloc(dlen + 1u + blen + 1u);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, dir, dlen);
+    out[dlen] = ':';
+    memcpy(out + dlen + 1u, base, blen + 1u);
+    return out;
 }
 
 static bool is_readable_regular_file(const char *path)
@@ -109,8 +150,13 @@ static char *make_env_entry(const char *key, const char *val)
 /* Clone environ, preserving locale and all other vars, overriding TERM and
  * COLORTERM. When zsh_zdotdir is non-NULL, also overrides ZDOTDIR and saves
  * the prior ZDOTDIR (if orig_zdotdir is non-NULL) in TERMINAL_ORIG_ZDOTDIR.
+ * When fish_xdg_data_dir is non-NULL, prepends it to XDG_DATA_DIRS (defaulting
+ * unset/empty XDG_DATA_DIRS to /usr/local/share:/usr/share per XDG spec).
  * Returns NULL on allocation failure. */
-static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
+static char **build_envp(const char *zsh_zdotdir,
+                         const char *orig_zdotdir,
+                         const char *fish_xdg_data_dir,
+                         const char *orig_xdg_data_dirs)
 {
     size_t count = 0;
     if (environ != NULL) {
@@ -119,8 +165,8 @@ static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
         }
     }
 
-    /* Extra slots: TERM, COLORTERM, ZDOTDIR, TERMINAL_ORIG_ZDOTDIR, NULL. */
-    char **envp = calloc(count + 5, sizeof(char *));
+    /* Extra slots: TERM, COLORTERM, ZDOTDIR, TERMINAL_ORIG_ZDOTDIR, XDG_DATA_DIRS, NULL. */
+    char **envp = calloc(count + 6, sizeof(char *));
     if (envp == NULL) {
         return NULL;
     }
@@ -147,11 +193,14 @@ static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
                    (has_env_key(e, "ZDOTDIR", 7) ||
                     has_env_key(e, "TERMINAL_ORIG_ZDOTDIR", 21))) {
             continue;
+        } else if (fish_xdg_data_dir != NULL &&
+                   has_env_key(e, "XDG_DATA_DIRS", 13)) {
+            continue;
         } else {
             envp[out] = strdup(e);
         }
         if (envp[out] == NULL) {
-            free_envp(envp);
+            free_str_array(envp);
             return NULL;
         }
         out++;
@@ -160,7 +209,7 @@ static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
     if (!saw_term) {
         envp[out] = strdup("TERM=xterm-256color");
         if (envp[out] == NULL) {
-            free_envp(envp);
+            free_str_array(envp);
             return NULL;
         }
         out++;
@@ -168,7 +217,7 @@ static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
     if (!saw_colorterm) {
         envp[out] = strdup("COLORTERM=truecolor");
         if (envp[out] == NULL) {
-            free_envp(envp);
+            free_str_array(envp);
             return NULL;
         }
         out++;
@@ -178,14 +227,29 @@ static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
         if (orig_zdotdir != NULL) {
             envp[out] = make_env_entry("TERMINAL_ORIG_ZDOTDIR", orig_zdotdir);
             if (envp[out] == NULL) {
-                free_envp(envp);
+                free_str_array(envp);
                 return NULL;
             }
             out++;
         }
         envp[out] = make_env_entry("ZDOTDIR", zsh_zdotdir);
         if (envp[out] == NULL) {
-            free_envp(envp);
+            free_str_array(envp);
+            return NULL;
+        }
+        out++;
+    }
+
+    if (fish_xdg_data_dir != NULL) {
+        char *merged = prepend_xdg_data_dir(orig_xdg_data_dirs, fish_xdg_data_dir);
+        if (merged == NULL) {
+            free_str_array(envp);
+            return NULL;
+        }
+        envp[out] = make_env_entry("XDG_DATA_DIRS", merged);
+        free(merged);
+        if (envp[out] == NULL) {
+            free_str_array(envp);
             return NULL;
         }
         out++;
@@ -249,10 +313,16 @@ static TerminalPty *pty_spawn_internal(int cols,
                                        const char *working_dir,
                                        bool shell_integration,
                                        const char *integration_dir,
+                                       const char *const *exec_argv,
                                        int *out_errno)
 {
+    bool has_exec_argv = (exec_argv != NULL && exec_argv[0] != NULL &&
+                          exec_argv[0][0] != '\0');
+
     const char *exec_path = "/bin/bash";
-    if (shell_path != NULL && shell_path[0] != '\0') {
+    if (has_exec_argv) {
+        exec_path = exec_argv[0];
+    } else if (shell_path != NULL && shell_path[0] != '\0') {
         exec_path = shell_path;
     } else if (fallback_to_env_shell) {
         const char *env_shell = getenv("SHELL");
@@ -264,21 +334,43 @@ static TerminalPty *pty_spawn_internal(int cols,
 
     const char *home_dir = getenv("HOME");
     const char *orig_zdotdir = getenv("ZDOTDIR");
+    const char *orig_xdg_data_dirs = getenv("XDG_DATA_DIRS");
 
     int master_fd = -1;
     int slave_setup_fd = -1;
     int err_pipe[2] = {-1, -1};
     char **envp = NULL;
+    char **custom_argv = NULL;
     char *resolved_int_dir = NULL;
     char *bash_rcfile = NULL;
     char *zsh_zdotdir = NULL;
     char *zsh_zshrc = NULL;
+    char *fish_xdg_data_dir = NULL;
+    char *fish_rc = NULL;
     TerminalPty *pty = NULL;
     int saved_errno = 0;
 
-    /* Prepare shell integration paths/env strictly in parent BEFORE fork(). */
-    const char *shell_base = path_basename(exec_path);
-    if (shell_integration && integration_dir != NULL && integration_dir[0] != '\0') {
+    if (has_exec_argv) {
+        size_t argc_count = 0;
+        while (exec_argv[argc_count] != NULL) {
+            argc_count++;
+        }
+        custom_argv = calloc(argc_count + 1u, sizeof(char *));
+        if (custom_argv == NULL) {
+            saved_errno = ENOMEM;
+            goto fail;
+        }
+        for (size_t i = 0; i < argc_count; i++) {
+            custom_argv[i] = strdup(exec_argv[i]);
+            if (custom_argv[i] == NULL) {
+                saved_errno = ENOMEM;
+                goto fail;
+            }
+        }
+        custom_argv[argc_count] = NULL;
+    } else if (shell_integration && integration_dir != NULL && integration_dir[0] != '\0') {
+        /* Prepare shell integration paths/env strictly in parent BEFORE fork(). */
+        const char *shell_base = path_basename(exec_path);
         resolved_int_dir = realpath(integration_dir, NULL);
         if (resolved_int_dir != NULL) {
             if (strcmp(shell_base, "bash") == 0) {
@@ -297,6 +389,21 @@ static TerminalPty *pty_spawn_internal(int cols,
                     is_readable_regular_file(cand_rc)) {
                     zsh_zdotdir = cand_dir;
                     zsh_zshrc = cand_rc;
+                } else {
+                    free(cand_dir);
+                    free(cand_rc);
+                }
+            } else if (strcmp(shell_base, "fish") == 0) {
+                char *cand_dir = join_path(resolved_int_dir, "fish");
+                char *cand_rc =
+                    (cand_dir != NULL)
+                        ? join_path(cand_dir,
+                                    "vendor_conf.d/terminal-shell-integration.fish")
+                        : NULL;
+                if (cand_dir != NULL && cand_rc != NULL &&
+                    is_readable_regular_file(cand_rc)) {
+                    fish_xdg_data_dir = cand_dir;
+                    fish_rc = cand_rc;
                 } else {
                     free(cand_dir);
                     free(cand_rc);
@@ -348,7 +455,8 @@ static TerminalPty *pty_spawn_internal(int cols,
         }
     }
 
-    envp = build_envp(zsh_zdotdir, orig_zdotdir);
+    envp = build_envp(zsh_zdotdir, orig_zdotdir,
+                      fish_xdg_data_dir, orig_xdg_data_dirs);
     if (envp == NULL) {
         saved_errno = errno ? errno : ENOMEM;
         goto fail;
@@ -368,7 +476,9 @@ static TerminalPty *pty_spawn_internal(int cols,
     const char *argv0 = path_basename(exec_path);
     char *const bash_argv[] = {(char *)argv0, (char *)"--rcfile", bash_rcfile, NULL};
     char *const plain_argv[] = {(char *)argv0, NULL};
-    char *const *argv = (bash_rcfile != NULL) ? bash_argv : plain_argv;
+    char *const *argv = (custom_argv != NULL)
+                            ? (char *const *)custom_argv
+                            : ((bash_rcfile != NULL) ? bash_argv : plain_argv);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -396,8 +506,10 @@ static TerminalPty *pty_spawn_internal(int cols,
     (void)close(err_pipe[0]);
     err_pipe[0] = -1;
 
-    free_envp(envp);
+    free_str_array(envp);
     envp = NULL;
+    free_str_array(custom_argv);
+    custom_argv = NULL;
     free(resolved_int_dir);
     resolved_int_dir = NULL;
     free(bash_rcfile);
@@ -406,6 +518,10 @@ static TerminalPty *pty_spawn_internal(int cols,
     zsh_zdotdir = NULL;
     free(zsh_zshrc);
     zsh_zshrc = NULL;
+    free(fish_xdg_data_dir);
+    fish_xdg_data_dir = NULL;
+    free(fish_rc);
+    fish_rc = NULL;
 
     if (pipe_rc < 0) {
         saved_errno = read_err;
@@ -439,11 +555,14 @@ fail:
     if (master_fd >= 0) {
         (void)close(master_fd);
     }
-    free_envp(envp);
+    free_str_array(envp);
+    free_str_array(custom_argv);
     free(resolved_int_dir);
     free(bash_rcfile);
     free(zsh_zdotdir);
     free(zsh_zshrc);
+    free(fish_xdg_data_dir);
+    free(fish_rc);
     free(pty);
     if (out_errno != NULL) {
         *out_errno = saved_errno;
@@ -455,7 +574,7 @@ fail:
 TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno)
 {
     return pty_spawn_internal(cols, rows, shell_path, false, NULL, false, NULL,
-                              out_errno);
+                              NULL, out_errno);
 }
 
 TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno)
@@ -469,7 +588,7 @@ TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno)
     }
     return pty_spawn_internal(opts->cols, opts->rows, opts->shell_path, true,
                               opts->working_dir, opts->shell_integration,
-                              opts->integration_dir, out_errno);
+                              opts->integration_dir, opts->exec_argv, out_errno);
 }
 
 bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap)

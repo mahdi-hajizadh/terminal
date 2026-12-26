@@ -14,6 +14,7 @@ static const char *const kContextMenuLabels[TERM_CTX_MENU_COUNT] = {
     "Paste",
     "Split Right",
     "Split Down",
+    "Zoom Pane",
     "New Tab",
     "Search",
     "Cycle Theme",
@@ -27,6 +28,7 @@ static const char *const kContextMenuHints[TERM_CTX_MENU_COUNT] = {
     "Ctrl+Shift+V",
     "Ctrl+Shift+D",
     "Ctrl+Shift+E",
+    "Ctrl+Shift+Enter",
     "Ctrl+Shift+T",
     "Ctrl+Shift+F",
     "Ctrl+Alt+T",
@@ -102,6 +104,13 @@ static bool colors_equal(SDL_Color a, SDL_Color b)
 
 static void ordered_selection(const TermSelection *sel, int *r0, int *c0, int *r1, int *c1)
 {
+    if (sel->rectangular) {
+        *r0 = sel->anchor_abs_row < sel->end_abs_row ? sel->anchor_abs_row : sel->end_abs_row;
+        *r1 = sel->anchor_abs_row > sel->end_abs_row ? sel->anchor_abs_row : sel->end_abs_row;
+        *c0 = sel->anchor_col < sel->end_col ? sel->anchor_col : sel->end_col;
+        *c1 = sel->anchor_col > sel->end_col ? sel->anchor_col : sel->end_col;
+        return;
+    }
     if (sel->anchor_abs_row < sel->end_abs_row ||
         (sel->anchor_abs_row == sel->end_abs_row && sel->anchor_col <= sel->end_col)) {
         *r0 = sel->anchor_abs_row;
@@ -116,13 +125,61 @@ static void ordered_selection(const TermSelection *sel, int *r0, int *c0, int *r
     }
 }
 
-static bool cell_selected(bool has_sel, int r0, int c0, int r1, int c1, int abs_row, int col)
+static bool cell_selected(bool has_sel, bool rectangular, int r0, int c0, int r1, int c1, int abs_row, int col)
 {
     if (!has_sel) return false;
     if (abs_row < r0 || abs_row > r1) return false;
+    if (rectangular) {
+        return col >= c0 && col <= c1;
+    }
     if (abs_row == r0 && col < c0) return false;
     if (abs_row == r1 && col > c1) return false;
     return true;
+}
+
+static bool cell_has_color_emoji(const TerminalCell *cell,
+                                 const TermFont *font,
+                                 const TerminalAppConfig *cfg)
+{
+    if (!cell || !font || !cfg || !cfg->color_emoji || !font->emoji_face) {
+        return false;
+    }
+    if (sprite_is_supported(cell->codepoint)) {
+        return false;
+    }
+    if (cell->combining[0] == 0xFE0Eu || cell->combining[1] == 0xFE0Eu) {
+        return false;
+    }
+    if (font_is_emoji_codepoint(cell->codepoint)) {
+        return true;
+    }
+    if (cell->combining[0] == 0xFE0Fu || cell->combining[1] == 0xFE0Fu) {
+        return true;
+    }
+    return false;
+}
+
+static bool cell_uses_cluster_path(const TerminalCell *cell,
+                                   const TermFont *font,
+                                   const TerminalAppConfig *cfg)
+{
+    if (!cell) return false;
+    if (cell->grapheme_id != 0) return true;
+    return cell_has_color_emoji(cell, font, cfg);
+}
+
+static bool utf8_looks_like_emoji(const char *utf8, size_t len)
+{
+    /* Match VS16 (U+FE0F = EF B8 8F), ZWJ (U+200D = E2 80 8D), or keycap (U+20E3 = E2 83 A3) */
+    for (size_t i = 0; i + 2 < len; i++) {
+        uint8_t b0 = (uint8_t)utf8[i];
+        uint8_t b1 = (uint8_t)utf8[i + 1];
+        uint8_t b2 = (uint8_t)utf8[i + 2];
+        if (b0 == 0xEFu && b1 == 0xB8u && b2 == 0x8Fu) return true;
+        if (b0 == 0xE2u && b1 == 0x80u && b2 == 0x8Du) return true;
+        if (b0 == 0xE2u && b1 == 0x83u && b2 == 0xA3u) return true;
+    }
+    return false;
 }
 
 /* Search highlight lookup: 0 = none, 1 = match, 2 = active match */
@@ -682,7 +739,11 @@ int renderer_next_timeout_ms(const TermRenderState *rs,
     if (tab && tab->root) {
         TermPane *panes[TERM_MAX_TOTAL_PANES];
         size_t count = 0;
-        collect_active_tab_panes(tab->root, panes, TERM_MAX_TOTAL_PANES, &count);
+        if (tab->zoomed_pane && tab->pane_count > 1) {
+            panes[count++] = tab->zoomed_pane;
+        } else {
+            collect_active_tab_panes(tab->root, panes, TERM_MAX_TOTAL_PANES, &count);
+        }
         for (size_t i = 0; i < count; i++) {
             if (panes[i]->dirty && panes[i]->sync_holding) {
                 Uint64 elapsed = (now_ms >= panes[i]->sync_start_ms) ? (now_ms - panes[i]->sync_start_ms) : 0;
@@ -694,6 +755,13 @@ int renderer_next_timeout_ms(const TermRenderState *rs,
                               ? (int)(panes[i]->bell_flash_until_ms - now_ms)
                               : 0;
                 if (best < 0 || rem < best) best = rem;
+            }
+            if (panes[i]->term) {
+                uint8_t pstate = TERM_PROGRESS_NONE, ppct = 0;
+                terminal_progress(panes[i]->term, &pstate, &ppct);
+                if (pstate == TERM_PROGRESS_INDETERMINATE) {
+                    if (best < 0 || 33 < best) best = 33;
+                }
             }
         }
     }
@@ -764,11 +832,21 @@ bool renderer_needs_draw(const TermRenderState *rs,
 
     TermPane *panes[TERM_MAX_TOTAL_PANES];
     size_t count = 0;
-    collect_active_tab_panes(tab->root, panes, TERM_MAX_TOTAL_PANES, &count);
+    if (tab->zoomed_pane && tab->pane_count > 1) {
+        panes[count++] = tab->zoomed_pane;
+    } else {
+        collect_active_tab_panes(tab->root, panes, TERM_MAX_TOTAL_PANES, &count);
+    }
     for (size_t i = 0; i < count; i++) {
         TermPane *p = panes[i];
         if (p->px_rect.w <= 0 || p->px_rect.h <= 0) continue;
         if (p->bell_flashing && now_ms >= p->bell_flash_until_ms) {
+            return true;
+        }
+        uint8_t pstate = TERM_PROGRESS_NONE, ppct = 0;
+        terminal_progress(p->term, &pstate, &ppct);
+        if (pstate != p->last_prog_state || ppct != p->last_prog_pct ||
+            pstate == TERM_PROGRESS_INDETERMINATE) {
             return true;
         }
         const TerminalGraphics *gfx = terminal_graphics(p->term);
@@ -791,8 +869,7 @@ static void draw_pane(TermRenderState *rs,
                       TermFont *font,
                       const TerminalAppConfig *cfg,
                       const TermSearchState *search,
-                      uint64_t hover_pane_id,
-                      uint16_t hover_hyperlink_id,
+                      const TermRenderOverlays *overlays,
                       TermPane *pane,
                       bool is_active,
                       bool is_split,
@@ -816,6 +893,7 @@ static void draw_pane(TermRenderState *rs,
     if (sb_off > sb_count) sb_off = sb_count;
 
     bool has_sel = pane->sel.has_selection;
+    bool sel_rect = pane->sel.rectangular;
     int sr0 = 0, sc0 = 0, sr1 = 0, sc1 = 0;
     if (has_sel) ordered_selection(&pane->sel, &sr0, &sc0, &sr1, &sc1);
 
@@ -829,7 +907,11 @@ static void draw_pane(TermRenderState *rs,
     float line_h = roundf(scale);
     if (line_h < 1.0f) line_h = 1.0f;
 
-    uint16_t active_hover_hl = (pane->id == hover_pane_id) ? hover_hyperlink_id : 0;
+    uint64_t hover_pane_id = overlays ? overlays->hover_pane_id : 0;
+    uint16_t active_hover_hl = (overlays && pane->id == hover_pane_id) ? overlays->hover_hyperlink_id : 0;
+    int hover_url_abs_row = (overlays && pane->id == hover_pane_id) ? overlays->hover_url_abs_row : -1;
+    int hover_url_start = (overlays && pane->id == hover_pane_id) ? overlays->hover_url_start_col : -1;
+    int hover_url_end = (overlays && pane->id == hover_pane_id) ? overlays->hover_url_end_col : -1;
 
     (void)SDL_SetRenderClipRect(r, &rect);
 
@@ -890,7 +972,7 @@ static void draw_pane(TermRenderState *rs,
             if (shit == 1) bg = match_bg;
             else if (shit == 2) bg = active_match_bg;
 
-            if (cell_selected(has_sel, sr0, sc0, sr1, sc1, abs_row, log)) {
+            if (cell_selected(has_sel, sel_rect, sr0, sc0, sr1, sc1, abs_row, log)) {
                 bg = sel_bg;
             }
             if (show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
@@ -956,6 +1038,7 @@ static void draw_pane(TermRenderState *rs,
                         if (cell->width == 0 || cell->codepoint == 0 || cell->codepoint == ' ') continue;
                         if (cell->attributes & TERM_ATTR_HIDDEN) continue;
                         if (sprite_is_supported(cell->codepoint)) continue;
+                        if (cell_uses_cluster_path(cell, font, cfg)) continue;
 
                         uint8_t w = (cell->width == 2 && vis + 1 < scr->columns) ? 2u : 1u;
                         bool bold = (cell->attributes & TERM_ATTR_BOLD) != 0;
@@ -1004,6 +1087,7 @@ static void draw_pane(TermRenderState *rs,
                     if (cell->width == 0 || cell->codepoint == 0 || cell->codepoint == ' ') continue;
                     if (cell->attributes & TERM_ATTR_HIDDEN) continue;
                     if (sprite_is_supported(cell->codepoint)) continue;
+                    if (cell_uses_cluster_path(cell, font, cfg)) continue;
 
                     uint8_t w = (cell->width == 2 && col + 1 < scr->columns) ? 2u : 1u;
                     bool bold = (cell->attributes & TERM_ATTR_BOLD) != 0;
@@ -1142,6 +1226,7 @@ static void draw_pane(TermRenderState *rs,
             }
         }
 
+        int abs_row = (sb_count - sb_off) + row;
         for (int vis = 0; vis < scr->columns; vis++) {
             int log = has_bidi ? bidi_visual_to_logical(&rs->bidi_scratch, vis) : vis;
             const TerminalCell *cell = &line->cells[log];
@@ -1149,6 +1234,7 @@ static void draw_pane(TermRenderState *rs,
 
             uint8_t w = (cell->width == 2 && vis + 1 < scr->columns) ? 2u : 1u;
             bool bold = (cell->attributes & TERM_ATTR_BOLD) != 0;
+            bool italic = (cell->attributes & TERM_ATTR_ITALIC) != 0;
             bool dim = (cell->attributes & TERM_ATTR_DIM) != 0;
             bool inv = (cell->attributes & TERM_ATTR_INVERSE) != 0;
             bool strike = (cell->attributes & TERM_ATTR_STRIKETHROUGH) != 0;
@@ -1168,14 +1254,72 @@ static void draw_pane(TermRenderState *rs,
 
             if (!hidden && sprite_is_supported(cell->codepoint)) {
                 (void)sprite_draw(r, cell->codepoint, (SDL_FRect){ x, y, box_w, cell_h }, fg, scale);
+            } else if (!hidden && cell_uses_cluster_path(cell, font, cfg)) {
+                char utf8[64];
+                size_t ulen = terminal_cell_utf8(pane->term, cell, utf8, sizeof(utf8));
+                if (ulen > 0) {
+                    bool try_emoji = cfg->color_emoji && font->emoji_face != NULL &&
+                                     (cell_has_color_emoji(cell, font, cfg) ||
+                                      utf8_looks_like_emoji(utf8, ulen));
+                    bool drawn_emoji = false;
+                    if (try_emoji) {
+                        const TermEmojiEntry *ee = font_get_emoji(font, utf8, ulen);
+                        if (ee && !ee->empty && ee->texture) {
+                            float draw_w = (float)ee->tex_w;
+                            float draw_h = (float)ee->tex_h;
+                            float sx = box_w / draw_w;
+                            float sy = cell_h / draw_h;
+                            float s = sx < sy ? sx : sy;
+                            draw_w *= s;
+                            draw_h *= s;
+                            SDL_FRect dst = {
+                                x + (box_w - draw_w) * 0.5f,
+                                y + (cell_h - draw_h) * 0.5f,
+                                draw_w,
+                                draw_h
+                            };
+                            SDL_SetTextureColorMod(ee->texture, 255, 255, 255);
+                            SDL_SetTextureAlphaMod(ee->texture, 255);
+                            SDL_RenderTexture(r, ee->texture, NULL, &dst);
+                            drawn_emoji = true;
+                        }
+                    }
+                    if (!drawn_emoji) {
+                        uint8_t style = (bold ? TERM_FONT_STYLE_BOLD : 0) |
+                                        (italic ? TERM_FONT_STYLE_ITALIC : 0);
+                        const TermRunEntry *re = font_get_shaped_run(font, utf8, ulen, style, false);
+                        if (re && !re->empty && re->texture) {
+                            float draw_w = (float)re->tex_w;
+                            float draw_h = (float)re->tex_h;
+                            if (draw_w > box_w || draw_h > cell_h) {
+                                float sx = box_w / draw_w;
+                                float sy = cell_h / draw_h;
+                                float s = sx < sy ? sx : sy;
+                                draw_w *= s;
+                                draw_h *= s;
+                            }
+                            SDL_FRect dst = {
+                                x + (box_w - draw_w) * 0.5f,
+                                y + (cell_h - draw_h) * 0.5f,
+                                draw_w,
+                                draw_h
+                            };
+                            SDL_SetTextureColorMod(re->texture, fg.r, fg.g, fg.b);
+                            SDL_RenderTexture(r, re->texture, NULL, &dst);
+                        }
+                    }
+                }
             }
 
             uint8_t ul_style = cell->underline_style;
             if (ul_style == TERM_ULINE_NONE && (cell->attributes & TERM_ATTR_UNDERLINE)) {
                 ul_style = TERM_ULINE_SINGLE;
             }
-            if (ul_style == TERM_ULINE_NONE && active_hover_hl != 0 &&
-                cell->hyperlink_id == active_hover_hl) {
+            bool hover_plain_url = (hover_url_abs_row == abs_row &&
+                                    log >= hover_url_start && log <= hover_url_end);
+            if (ul_style == TERM_ULINE_NONE &&
+                ((active_hover_hl != 0 && cell->hyperlink_id == active_hover_hl) ||
+                 hover_plain_url)) {
                 ul_style = TERM_ULINE_SINGLE;
             }
             if (ul_style != TERM_ULINE_NONE) {
@@ -1228,6 +1372,48 @@ static void draw_pane(TermRenderState *rs,
 
     /* Kitty Graphics foreground layer (z >= 0) */
     draw_gfx_layer(rs, r, pane, sb_count, sb_off, origin_x, origin_y, cell_w, cell_h, true);
+
+    /* OSC 9;4 progress bar along the top edge of the pane */
+    uint8_t prog_state = TERM_PROGRESS_NONE;
+    uint8_t prog_pct = 0;
+    terminal_progress(pane->term, &prog_state, &prog_pct);
+    pane->last_prog_state = prog_state;
+    pane->last_prog_pct = prog_pct;
+    if (prog_state != TERM_PROGRESS_NONE) {
+        float bar_h = roundf(3.0f * scale);
+        if (bar_h < 3.0f) bar_h = 3.0f;
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 0x50);
+        SDL_FRect track = { (float)rect.x, (float)rect.y, (float)rect.w, bar_h };
+        SDL_RenderFillRect(r, &track);
+
+        SDL_Color pcol = term_cfg_color(cfg->accent, 0xFF);
+        if (prog_state == TERM_PROGRESS_ERROR) {
+            pcol = (SDL_Color){ 0xE5, 0x48, 0x4D, 0xFF };
+        } else if (prog_state == TERM_PROGRESS_PAUSED) {
+            pcol = (SDL_Color){ 0xF5, 0xA5, 0x24, 0xFF };
+        }
+        SDL_SetRenderDrawColor(r, pcol.r, pcol.g, pcol.b, pcol.a);
+        if (prog_state == TERM_PROGRESS_INDETERMINATE) {
+            float seg_w = (float)rect.w * 0.25f;
+            if (seg_w < 24.0f * scale) seg_w = 24.0f * scale;
+            if (seg_w > (float)rect.w) seg_w = (float)rect.w;
+            float phase = (float)(now_ms % 1400u) / 1400.0f;
+            float pos = 0.5f - 0.5f * cosf(phase * 2.0f * (float)M_PI);
+            float sx = (float)rect.x + pos * ((float)rect.w - seg_w);
+            SDL_FRect fill = { sx, (float)rect.y, seg_w, bar_h };
+            SDL_RenderFillRect(r, &fill);
+        } else {
+            uint8_t clamped = prog_pct > 100u ? 100u : prog_pct;
+            if ((prog_state == TERM_PROGRESS_ERROR || prog_state == TERM_PROGRESS_PAUSED) && clamped == 0u) {
+                clamped = 100u;
+            }
+            float fill_w = (float)rect.w * ((float)clamped / 100.0f);
+            SDL_FRect fill = { (float)rect.x, (float)rect.y, fill_w, bar_h };
+            SDL_RenderFillRect(r, &fill);
+        }
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    }
 
     /* Visual bell subtle tint flash */
     if (pane->bell_flashing) {
@@ -1388,8 +1574,10 @@ static void draw_tab_bar(SDL_Renderer *r,
         const char *title = workspace_tab_title(ws, i, fallback, sizeof(fallback));
         char short_title[68];
         utf8_copy_prefix(short_title, sizeof(short_title), title, 64);
-        char label[96];
-        snprintf(label, sizeof(label), "%d: %s", i + 1, short_title);
+        bool tab_zoomed = (ws->tabs[i].zoomed_pane != NULL && ws->tabs[i].pane_count > 1);
+        char label[104];
+        snprintf(label, sizeof(label), "%d: %s%s", i + 1, short_title,
+                 tab_zoomed ? " [ZOOM]" : "");
 
         SDL_Rect cr = lay.close_rects[i];
         float text_right = (cr.w > 0) ? ((float)cr.x - 4.0f * scale) : ((float)(tr.x + tr.w) - pad);
@@ -1524,7 +1712,7 @@ static void draw_inspector_hud(SDL_Renderer *r,
     float panel_x = (float)(px_w - panel_w) - margin;
     if (panel_x < margin) panel_x = margin;
     float panel_y = (float)tab_bar_h + margin;
-    float panel_h = row_h * 12.2f + 2.0f * pad_y;
+    float panel_h = row_h * 13.2f + 2.0f * pad_y;
     if (panel_h > (float)avail_h - 2.0f * margin) {
         panel_h = (float)avail_h - 2.0f * margin;
     }
@@ -1590,6 +1778,8 @@ static void draw_inspector_hud(SDL_Renderer *r,
     if (scr->mouse_sgr && mp < sizeof(modes)) mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "SGR ");
     if (scr->focus_events && mp < sizeof(modes)) mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "FOCUS ");
     if (scr->sync_output && mp < sizeof(modes)) mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "SYNC ");
+    if (scr->grapheme_mode && mp < sizeof(modes)) mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "GRAPHEME(?2027) ");
+    if (scr->declrm_mode && mp < sizeof(modes)) mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "DECSLRM(?69) ");
     if (terminal_reverse_video(pane->term) && mp < sizeof(modes)) {
         mp += (size_t)snprintf(modes + mp, sizeof(modes) - mp, "REV ");
     }
@@ -1619,6 +1809,18 @@ static void draw_inspector_hud(SDL_Renderer *r,
     size_t gfx_pls = gfx ? gfx_placement_count(gfx) : 0;
     double gfx_kib = gfx ? ((double)gfx_memory_bytes(gfx) / 1024.0) : 0.0;
 
+    uint8_t prog_state = TERM_PROGRESS_NONE, prog_pct = 0;
+    terminal_progress(pane->term, &prog_state, &prog_pct);
+    char prog_str[64];
+    switch (prog_state) {
+    case TERM_PROGRESS_NORMAL:        snprintf(prog_str, sizeof(prog_str), "normal (%u%%)", (unsigned)prog_pct); break;
+    case TERM_PROGRESS_ERROR:         snprintf(prog_str, sizeof(prog_str), "error (%u%%)", (unsigned)prog_pct); break;
+    case TERM_PROGRESS_INDETERMINATE: snprintf(prog_str, sizeof(prog_str), "indeterminate"); break;
+    case TERM_PROGRESS_PAUSED:        snprintf(prog_str, sizeof(prog_str), "paused (%u%%)", (unsigned)prog_pct); break;
+    case TERM_PROGRESS_NONE:
+    default:                          snprintf(prog_str, sizeof(prog_str), "none"); break;
+    }
+
     const char *labels[] = {
         "Grid",
         "Scrollback",
@@ -1626,13 +1828,14 @@ static void draw_inspector_hud(SDL_Renderer *r,
         "Modes",
         "CWD",
         "Exit Code",
+        "Progress",
         "Theme",
         "Font",
         "GPU Atlas",
         "Kitty Gfx",
         "Bell"
     };
-    char vals[11][224];
+    char vals[12][224];
     snprintf(vals[0], sizeof(vals[0]), "%d x %d", scr->columns, scr->rows);
     snprintf(vals[1], sizeof(vals[1]), "%d / %d  (off %d)", sb_count, pane->scrollback_cap, pane->scrollback_offset);
     snprintf(vals[2], sizeof(vals[2]), "r%d c%d  %s", scr->cursor_row + 1, scr->cursor_col + 1,
@@ -1641,19 +1844,20 @@ static void draw_inspector_hud(SDL_Renderer *r,
     snprintf(vals[4], sizeof(vals[4]), "%s", cwd_short);
     snprintf(vals[5], sizeof(vals[5]), "%d%s", scr->last_exit_code,
              scr->command_running ? "  (running)" : "");
-    snprintf(vals[6], sizeof(vals[6]), "%s", cfg->theme);
-    snprintf(vals[7], sizeof(vals[7]), "%.1f pt  scale %.2fx", font->base_pt_size, font->display_scale);
-    snprintf(vals[8], sizeof(vals[8]), "%zu px (%.1f%%) g:%llu n:%zu",
+    snprintf(vals[6], sizeof(vals[6]), "%s", prog_str);
+    snprintf(vals[7], sizeof(vals[7]), "%s", cfg->theme);
+    snprintf(vals[8], sizeof(vals[8]), "%.1f pt  scale %.2fx", font->base_pt_size, font->display_scale);
+    snprintf(vals[9], sizeof(vals[9]), "%zu px (%.1f%%) g:%llu n:%zu",
              font->atlas_used_px, atlas_pct,
              (unsigned long long)font->atlas_gen, font->cache_count);
-    snprintf(vals[9], sizeof(vals[9]), "img:%zu  pl:%zu  %.1f KiB", gfx_imgs, gfx_pls, gfx_kib);
-    snprintf(vals[10], sizeof(vals[10]), "%llu  visual:%s",
+    snprintf(vals[10], sizeof(vals[10]), "img:%zu  pl:%zu  %.1f KiB", gfx_imgs, gfx_pls, gfx_kib);
+    snprintf(vals[11], sizeof(vals[11]), "%llu  visual:%s",
              (unsigned long long)terminal_bell_count(pane->term),
              cfg->bell_visual ? "on" : "off");
 
     float lbl_w = roundf(88.0f * scale);
     if (lbl_w > tw * 0.40f) lbl_w = tw * 0.40f;
-    for (int i = 0; i < 11 && y + row_h <= bottom + 1.0f; i++) {
+    for (int i = 0; i < 12 && y + row_h <= bottom + 1.0f; i++) {
         draw_shaped_text(r, font, labels[i], 0, tx, y, lbl_w, row_h, muted, false);
         draw_shaped_text(r, font, vals[i], 0, tx + lbl_w, y, tw - lbl_w, row_h, fg, false);
         y += row_h;
@@ -1719,7 +1923,7 @@ static void draw_context_menu(SDL_Renderer *r,
         SDL_Rect ir = context_menu_item_rect(menu, i);
 
         /* Draw separator line before grouped sections */
-        if (i == 2 || i == 5 || i == 9) {
+        if (i == 2 || i == 6 || i == 10) {
             float sy = (float)ir.y - (float)menu->sep_h_px * 0.5f;
             SDL_FRect sep = { (float)menu->x_px + 8.0f * scale, sy,
                               (float)menu->width_px - 16.0f * scale, 1.0f };
@@ -1763,8 +1967,7 @@ static void draw_pane_subtree(TermRenderState *rs,
                               TermFont *font,
                               const TerminalAppConfig *cfg,
                               const TermSearchState *search,
-                              uint64_t hover_pane_id,
-                              uint16_t hover_hyperlink_id,
+                              const TermRenderOverlays *overlays,
                               TermLayoutNode *node,
                               const TermPane *active_pane,
                               bool is_split,
@@ -1774,15 +1977,43 @@ static void draw_pane_subtree(TermRenderState *rs,
     if (!node) return;
     if (node->is_leaf) {
         if (node->pane) {
-            draw_pane(rs, r, font, cfg, search, hover_pane_id, hover_hyperlink_id,
+            draw_pane(rs, r, font, cfg, search, overlays,
                       node->pane, node->pane == active_pane, is_split, scale, now_ms);
         }
         return;
     }
-    draw_pane_subtree(rs, r, font, cfg, search, hover_pane_id, hover_hyperlink_id,
+    draw_pane_subtree(rs, r, font, cfg, search, overlays,
                       node->a, active_pane, is_split, scale, now_ms);
-    draw_pane_subtree(rs, r, font, cfg, search, hover_pane_id, hover_hyperlink_id,
+    draw_pane_subtree(rs, r, font, cfg, search, overlays,
                       node->b, active_pane, is_split, scale, now_ms);
+}
+
+static void draw_zoom_badge(SDL_Renderer *r,
+                            TermFont *font,
+                            const TerminalAppConfig *cfg,
+                            int px_w,
+                            int tab_bar_h,
+                            float scale)
+{
+    float bw = roundf(66.0f * scale);
+    float bh = roundf(20.0f * scale);
+    float pad = roundf(8.0f * scale);
+    float x = (float)px_w - bw - pad;
+    float y = (float)tab_bar_h + pad;
+    if (x < 0.0f) return;
+
+    SDL_Color accent = term_cfg_color(cfg->accent, 0xFF);
+    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xE0);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_FRect pill = { x, y, bw, bh };
+    SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, bg.a);
+    SDL_RenderFillRect(r, &pill);
+    SDL_SetRenderDrawColor(r, accent.r, accent.g, accent.b, 0xFF);
+    SDL_RenderRect(r, &pill);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+
+    draw_shaped_text(r, font, "[ZOOM]", TERM_FONT_STYLE_BOLD,
+                     x + 4.0f * scale, y, bw - 8.0f * scale, bh, accent, false);
 }
 
 void renderer_draw_workspace(TermRenderState *rs,
@@ -1802,25 +2033,30 @@ void renderer_draw_workspace(TermRenderState *rs,
     SDL_Color bg = term_cfg_color(cfg->bg, 0xFF);
     SDL_Color border_bg = term_cfg_color(cfg->pane_border, 0xFF);
     TermTab *tab = workspace_active_tab(ws);
+    bool is_zoomed = (tab && tab->zoomed_pane != NULL && tab->pane_count > 1);
     if (tab && tab->active_pane && tab->active_pane->term &&
-        tab->pane_count == 1 && terminal_reverse_video(tab->active_pane->term)) {
+        (tab->pane_count == 1 || is_zoomed) &&
+        terminal_reverse_video(tab->active_pane->term)) {
         bg = term_cfg_color(cfg->fg, 0xFF);
     }
 
-    SDL_Color clear_col = (tab && tab->pane_count > 1) ? border_bg : bg;
+    SDL_Color clear_col = (tab && tab->pane_count > 1 && !is_zoomed) ? border_bg : bg;
     SDL_SetRenderDrawColor(r, clear_col.r, clear_col.g, clear_col.b, 0xFF);
     SDL_RenderClear(r);
 
     int tab_bar_h = workspace_tab_bar_height(ws, cfg, win->display_scale);
     draw_tab_bar(r, font, ws, cfg, overlays, win->px_w, tab_bar_h, win->display_scale);
 
-    uint64_t hover_pane_id = overlays ? overlays->hover_pane_id : 0;
-    uint16_t hover_hl_id = overlays ? overlays->hover_hyperlink_id : 0;
-
     if (tab && tab->root) {
-        draw_pane_subtree(rs, r, font, cfg, search, hover_pane_id, hover_hl_id,
-                          tab->root, tab->active_pane, tab->pane_count > 1,
-                          win->display_scale, now_ms);
+        if (is_zoomed) {
+            draw_pane(rs, r, font, cfg, search, overlays,
+                      tab->zoomed_pane, true, false, win->display_scale, now_ms);
+            draw_zoom_badge(r, font, cfg, win->px_w, tab_bar_h, win->display_scale);
+        } else {
+            draw_pane_subtree(rs, r, font, cfg, search, overlays,
+                              tab->root, tab->active_pane, tab->pane_count > 1,
+                              win->display_scale, now_ms);
+        }
     }
 
     if (overlays && overlays->inspector_open && tab && tab->active_pane) {

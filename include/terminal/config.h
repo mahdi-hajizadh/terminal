@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +73,8 @@ typedef enum {
     TERM_KB_ZOOM_IN,
     TERM_KB_ZOOM_OUT,
     TERM_KB_ZOOM_RESET,
+    TERM_KB_ZOOM_PANE,
+    TERM_KB_NEW_WINDOW,
     TERM_KB_RELOAD_CONFIG,
     TERM_KB_TOGGLE_INSPECTOR,
     TERM_KB_CYCLE_THEME,
@@ -108,6 +111,9 @@ typedef struct {
     bool confirm_close_running;   /* Default true (warn closing active command) */
     bool bold_is_bright;          /* Default false (render bold ANSI 0..7 bright) */
     bool bell_visual;             /* Default true (subtle visual bell flash) */
+    bool desktop_notifications;   /* Default true (allow OSC 9/777 notifications) */
+    bool detect_urls;             /* Default true (plain-text URL auto-detection) */
+    bool color_emoji;             /* Default true (NotoColorEmoji full-color rendering) */
     int tab_bar_style;            /* Default TERM_TAB_BAR_AUTO (0=auto, 1=always, 2=never) */
     int window_width;             /* Default 920, clamped [320, 3840] */
     int window_height;            /* Default 580, clamped [200, 2160] */
@@ -145,6 +151,12 @@ bool config_apply_theme(TerminalAppConfig *cfg, const char *theme_name);
  * wrapping around all 15 presets. Returns "charcoal" if current is NULL,
  * empty, or unrecognized. */
 const char *config_next_theme_name(const char *current);
+
+/* Print all 15 built-in theme names to out, one per line. */
+void config_list_themes(FILE *out);
+
+/* Print the active resolved config as valid config.ini text to out. */
+void config_print_effective(const TerminalAppConfig *cfg, FILE *out);
 
 /* Match a key event against cfg->keybinds in reverse order so later entries
  * override earlier ones. key_name is normalized case-insensitively (including

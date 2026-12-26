@@ -56,13 +56,28 @@ struct Terminal {
     TerminalGraphics *gfx;
     uint64_t last_gfx_sb_dropped;
 
+    /* Shared grapheme cluster store (lazily allocated on first cluster) */
+    GraphemeTable *graphemes;
+
+    /* OSC 9;4 progress bar state */
+    uint8_t progress_state;
+    uint8_t progress_pct;
+
+    /* XTGETTCAP (DCS + q) buffer */
+    char   dcs_buf[TERM_PARSER_MAX_STRING_LEN + 1];
+    size_t dcs_len;
+    bool   dcs_xtgettcap;
+    bool   dcs_overflow;
+
     /* Modes */
     bool app_cursor_keys; /* DECCKM (?1) */
     bool reverse_video;   /* DECSCNM (?5) */
     bool origin_mode;     /* DECOM (?6) */
     bool auto_wrap;       /* DECAWM (?7) */
     bool cursor_visible;  /* DECTCEM (?25) */
+    bool declrm_mode;     /* DECSLRM (?69) */
     bool bracketed_paste; /* ?2004 */
+    bool grapheme_mode;   /* ?2027 */
     bool insert_mode;     /* IRM (4) */
     TermCursorStyle cursor_style; /* DECSCUSR */
     TermMouseMode mouse_mode;     /* ?9 / ?1000 / ?1002 / ?1003 */
@@ -136,6 +151,10 @@ static void sync_view(Terminal *t)
     t->view.focus_events = t->focus_events;
     t->view.sync_output = t->sync_output;
     t->view.reverse_video = t->reverse_video;
+    t->view.grapheme_mode = t->grapheme_mode;
+    t->view.declrm_mode = t->declrm_mode;
+    t->view.progress_state = t->progress_state;
+    t->view.progress_pct = t->progress_pct;
     t->view.kitty_kbd_flags = active_kbd_flags(sb);
     t->view.command_running = t->command_running;
     t->view.last_exit_code = t->last_exit_code;
@@ -211,6 +230,7 @@ static void restore_cursor_full(Terminal *t, ScreenBuffer *sb,
     if (sb->cursor_col >= sb->cols) sb->cursor_col = sb->cols - 1;
     sb->pending_wrap = src->pending_wrap;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 
     t->fg = src->fg;
     t->bg = src->bg;
@@ -312,6 +332,7 @@ static void tab_forward(Terminal *t, int count)
     sb->cursor_col = col;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
     t->generation++;
 }
 
@@ -336,6 +357,7 @@ static void tab_backward(Terminal *t, int count)
     sb->cursor_col = col;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
     t->generation++;
 }
 
@@ -343,9 +365,10 @@ static void move_cursor_home(Terminal *t)
 {
     ScreenBuffer *sb = t->active;
     sb->cursor_row = t->origin_mode ? sb->scroll_top : 0;
-    sb->cursor_col = 0;
+    sb->cursor_col = t->origin_mode ? sb->margin_left : 0;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 static void do_index(Terminal *t)
@@ -353,8 +376,11 @@ static void do_index(Terminal *t)
     ScreenBuffer *sb = t->active;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 
-    if (sb->cursor_row == sb->scroll_bottom) {
+    bool in_hmargin = (sb->cursor_col >= sb->margin_left &&
+                       sb->cursor_col <= sb->margin_right);
+    if (sb->cursor_row == sb->scroll_bottom && in_hmargin) {
         screen_scroll_up(sb, sb->scroll_top, sb->scroll_bottom, 1,
                          !t->alt_active, t->bg);
     } else if (sb->cursor_row < sb->rows - 1) {
@@ -368,8 +394,11 @@ static void do_reverse_index(Terminal *t)
     ScreenBuffer *sb = t->active;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 
-    if (sb->cursor_row == sb->scroll_top) {
+    bool in_hmargin = (sb->cursor_col >= sb->margin_left &&
+                       sb->cursor_col <= sb->margin_right);
+    if (sb->cursor_row == sb->scroll_top && in_hmargin) {
         screen_scroll_down(sb, sb->scroll_top, sb->scroll_bottom, 1, t->bg);
     } else if (sb->cursor_row > 0) {
         sb->cursor_row--;
@@ -415,8 +444,11 @@ static void on_execute(void *user, uint8_t ctrl)
     case 0x08: /* BS */
         sb->pending_wrap = false;
         sb->has_base_cell = false;
+        sb->pending_zwj = false;
         t->last_printed_cp = 0;
-        if (sb->cursor_col > 0)
+        if (sb->cursor_col > sb->margin_left)
+            sb->cursor_col--;
+        else if (sb->cursor_col < sb->margin_left && sb->cursor_col > 0)
             sb->cursor_col--;
         t->generation++;
         break;
@@ -433,8 +465,9 @@ static void on_execute(void *user, uint8_t ctrl)
     case 0x0D: /* CR */
         sb->pending_wrap = false;
         sb->has_base_cell = false;
+        sb->pending_zwj = false;
         t->last_printed_cp = 0;
-        sb->cursor_col = 0;
+        sb->cursor_col = (sb->cursor_col >= sb->margin_left) ? sb->margin_left : 0;
         t->generation++;
         break;
     case 0x0E: /* SO: invoke G1 into GL */
@@ -456,6 +489,12 @@ static void full_reset(Terminal *t)
     t->underline_style = TERM_ULINE_NONE;
     t->attrs = 0;
     clear_hyperlinks(t);
+    grapheme_table_clear(t->graphemes);
+    t->progress_state = TERM_PROGRESS_NONE;
+    t->progress_pct = 0;
+    t->dcs_len = 0;
+    t->dcs_xtgettcap = false;
+    t->dcs_overflow = false;
     t->command_running = false;
     t->last_exit_code = 0;
     t->app_cursor_keys = false;
@@ -463,7 +502,9 @@ static void full_reset(Terminal *t)
     t->origin_mode = false;
     t->auto_wrap = true;
     t->cursor_visible = true;
+    t->declrm_mode = false;
     t->bracketed_paste = false;
+    t->grapheme_mode = false;
     t->insert_mode = false;
     t->cursor_style = TERM_CURSOR_BLOCK;
     t->mouse_mode = TERM_MOUSE_NONE;
@@ -480,10 +521,13 @@ static void full_reset(Terminal *t)
     t->active = &t->primary;
     t->primary.scroll_top = 0;
     t->primary.scroll_bottom = t->primary.rows - 1;
+    t->primary.margin_left = 0;
+    t->primary.margin_right = t->primary.cols - 1;
     t->primary.cursor_row = 0;
     t->primary.cursor_col = 0;
     t->primary.pending_wrap = false;
     t->primary.has_base_cell = false;
+    t->primary.pending_zwj = false;
     screen_erase_display(&t->primary, 2, TERM_COLOR_DEFAULT);
     screen_clear_scrollback(&t->primary);
     memset(&t->primary.saved, 0, sizeof(t->primary.saved));
@@ -492,10 +536,13 @@ static void full_reset(Terminal *t)
 
     t->alt.scroll_top = 0;
     t->alt.scroll_bottom = t->alt.rows - 1;
+    t->alt.margin_left = 0;
+    t->alt.margin_right = t->alt.cols - 1;
     t->alt.cursor_row = 0;
     t->alt.cursor_col = 0;
     t->alt.pending_wrap = false;
     t->alt.has_base_cell = false;
+    t->alt.pending_zwj = false;
     screen_erase_display(&t->alt, 2, TERM_COLOR_DEFAULT);
     memset(&t->alt.saved, 0, sizeof(t->alt.saved));
     memset(&t->alt.csi_saved, 0, sizeof(t->alt.csi_saved));
@@ -516,11 +563,15 @@ static void soft_reset(Terminal *t)
     t->underline_style = TERM_ULINE_NONE;
     t->active_hyperlink_id = 0;
     t->attrs = 0;
+    t->progress_state = TERM_PROGRESS_NONE;
+    t->progress_pct = 0;
     t->app_cursor_keys = false;
     t->reverse_video = false;
     t->origin_mode = false;
     t->auto_wrap = true;
     t->cursor_visible = true;
+    t->declrm_mode = false;
+    t->grapheme_mode = false;
     t->insert_mode = false;
     t->sync_output = false;
     t->charset_g0 = CHARSET_ASCII;
@@ -531,8 +582,11 @@ static void soft_reset(Terminal *t)
     ScreenBuffer *sb = t->active;
     sb->scroll_top = 0;
     sb->scroll_bottom = sb->rows - 1;
+    sb->margin_left = 0;
+    sb->margin_right = sb->cols - 1;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
     sb->kbd_stack_len = 0;
     memset(&sb->saved, 0, sizeof(sb->saved));
     memset(&sb->csi_saved, 0, sizeof(sb->csi_saved));
@@ -554,6 +608,7 @@ static void screen_alignment_test(Terminal *t)
             cell->underline_color = TERM_COLOR_DEFAULT;
             cell->attributes = 0;
             cell->hyperlink_id = 0;
+            cell->grapheme_id = 0;
             cell->underline_style = TERM_ULINE_NONE;
             cell->width = 1;
         }
@@ -563,10 +618,13 @@ static void screen_alignment_test(Terminal *t)
     }
     sb->scroll_top = 0;
     sb->scroll_bottom = sb->rows - 1;
+    sb->margin_left = 0;
+    sb->margin_right = sb->cols - 1;
     sb->cursor_row = 0;
     sb->cursor_col = 0;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
     t->generation++;
 }
 
@@ -592,7 +650,9 @@ static void on_esc_dispatch(void *user,
             break;
         case 'E': /* NEL */
             t->last_printed_cp = 0;
-            t->active->cursor_col = 0;
+            t->active->cursor_col =
+                (t->active->cursor_col >= t->active->margin_left)
+                    ? t->active->margin_left : 0;
             do_index(t);
             break;
         case 'H': /* HTS */
@@ -824,10 +884,13 @@ static void enter_alt_screen(Terminal *t)
 
     t->alt.scroll_top = 0;
     t->alt.scroll_bottom = t->alt.rows - 1;
+    t->alt.margin_left = 0;
+    t->alt.margin_right = t->alt.cols - 1;
     t->alt.cursor_row = 0;
     t->alt.cursor_col = 0;
     t->alt.pending_wrap = false;
     t->alt.has_base_cell = false;
+    t->alt.pending_zwj = false;
     screen_erase_display(&t->alt, 2, TERM_COLOR_DEFAULT);
     t->generation++;
 }
@@ -881,6 +944,16 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
                 t->cursor_visible = enable;
                 t->generation++;
                 break;
+            case 69: /* DECSLRM left/right margin mode */
+                t->declrm_mode = enable;
+                if (!enable) {
+                    t->primary.margin_left = 0;
+                    t->primary.margin_right = t->primary.cols - 1;
+                    t->alt.margin_left = 0;
+                    t->alt.margin_right = t->alt.cols - 1;
+                }
+                t->generation++;
+                break;
             case 1000: /* Normal mouse tracking */
                 if (enable)
                     t->mouse_mode = TERM_MOUSE_NORMAL;
@@ -921,6 +994,12 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
                         t->generation++;
                 }
                 break;
+            case 2027: /* Grapheme cluster mode */
+                if (t->grapheme_mode != enable) {
+                    t->grapheme_mode = enable;
+                    t->generation++;
+                }
+                break;
             default:
                 break;
             }
@@ -948,6 +1027,7 @@ static void handle_decrqm(Terminal *t, const TerminalCsi *csi)
         case 7:    pm = t->auto_wrap ? 1 : 2; break;
         case 9:    pm = (t->mouse_mode == TERM_MOUSE_X10) ? 1 : 2; break;
         case 25:   pm = t->cursor_visible ? 1 : 2; break;
+        case 69:   pm = t->declrm_mode ? 1 : 2; break;
         case 1000: pm = (t->mouse_mode == TERM_MOUSE_NORMAL) ? 1 : 2; break;
         case 1002: pm = (t->mouse_mode == TERM_MOUSE_BUTTON) ? 1 : 2; break;
         case 1003: pm = (t->mouse_mode == TERM_MOUSE_ANY) ? 1 : 2; break;
@@ -956,6 +1036,7 @@ static void handle_decrqm(Terminal *t, const TerminalCsi *csi)
         case 1049: pm = t->alt_active ? 1 : 2; break;
         case 2004: pm = t->bracketed_paste ? 1 : 2; break;
         case 2026: pm = t->sync_output ? 1 : 2; break;
+        case 2027: pm = t->grapheme_mode ? 1 : 2; break;
         default:   pm = 0; break;
         }
     } else {
@@ -1095,6 +1176,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 sb->cursor_row = min_row;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1109,6 +1191,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 sb->cursor_row = max_row;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1116,22 +1199,28 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
     case 'a': /* HPR */
         {
             int n = csi_param_default(csi, 0, 1, true);
+            int max_col = (sb->cursor_col <= sb->margin_right)
+                              ? sb->margin_right : (sb->cols - 1);
             sb->cursor_col += n;
-            if (sb->cursor_col >= sb->cols)
-                sb->cursor_col = sb->cols - 1;
+            if (sb->cursor_col > max_col)
+                sb->cursor_col = max_col;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
     case 'D': /* CUB */
         {
             int n = csi_param_default(csi, 0, 1, true);
+            int min_col = (sb->cursor_col >= sb->margin_left)
+                              ? sb->margin_left : 0;
             sb->cursor_col -= n;
-            if (sb->cursor_col < 0)
-                sb->cursor_col = 0;
+            if (sb->cursor_col < min_col)
+                sb->cursor_col = min_col;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1143,9 +1232,10 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             sb->cursor_row += n;
             if (sb->cursor_row > max_row)
                 sb->cursor_row = max_row;
-            sb->cursor_col = 0;
+            sb->cursor_col = (sb->cursor_col >= sb->margin_left) ? sb->margin_left : 0;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1156,9 +1246,10 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             sb->cursor_row -= n;
             if (sb->cursor_row < min_row)
                 sb->cursor_row = min_row;
-            sb->cursor_col = 0;
+            sb->cursor_col = (sb->cursor_col >= sb->margin_left) ? sb->margin_left : 0;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1166,11 +1257,18 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
     case '`': /* HPA */
         {
             int col = csi_param_default(csi, 0, 1, true) - 1;
-            if (col < 0) col = 0;
-            if (col >= sb->cols) col = sb->cols - 1;
+            if (t->origin_mode) {
+                col += sb->margin_left;
+                if (col < sb->margin_left) col = sb->margin_left;
+                if (col > sb->margin_right) col = sb->margin_right;
+            } else {
+                if (col < 0) col = 0;
+                if (col >= sb->cols) col = sb->cols - 1;
+            }
             sb->cursor_col = col;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1201,16 +1299,20 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 r += sb->scroll_top;
                 if (r < sb->scroll_top) r = sb->scroll_top;
                 if (r > sb->scroll_bottom) r = sb->scroll_bottom;
+                c += sb->margin_left;
+                if (c < sb->margin_left) c = sb->margin_left;
+                if (c > sb->margin_right) c = sb->margin_right;
             } else {
                 if (r < 0) r = 0;
                 if (r >= sb->rows) r = sb->rows - 1;
+                if (c < 0) c = 0;
+                if (c >= sb->cols) c = sb->cols - 1;
             }
-            if (c < 0) c = 0;
-            if (c >= sb->cols) c = sb->cols - 1;
             sb->cursor_row = r;
             sb->cursor_col = c;
             sb->pending_wrap = false;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1306,8 +1408,11 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 int r = t->origin_mode
                             ? (sb->cursor_row - sb->scroll_top + 1)
                             : (sb->cursor_row + 1);
+                int c = t->origin_mode
+                            ? (sb->cursor_col - sb->margin_left + 1)
+                            : (sb->cursor_col + 1);
                 if (r < 1) r = 1;
-                int c = sb->cursor_col + 1;
+                if (c < 1) c = 1;
                 char buf[32];
                 int n = snprintf(buf, sizeof(buf), "\x1b[%d;%dR", r, c);
                 if (n > 0 && (size_t)n < sizeof(buf))
@@ -1329,8 +1434,19 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             }
         }
         break;
-    case 's': /* Save cursor position (SCP) */
-        if (csi->param_count == 0) {
+    case 's': /* DECSLRM (when ?69 set) or SCOSC save cursor */
+        if (t->declrm_mode) {
+            int left = csi_param_default(csi, 0, 1, true);
+            int right = csi_param_default(csi, 1, sb->cols, true);
+            if (left < 1) left = 1;
+            if (right > sb->cols) right = sb->cols;
+            if (left < right) {
+                sb->margin_left = left - 1;
+                sb->margin_right = right - 1;
+                move_cursor_home(t);
+                t->generation++;
+            }
+        } else if (csi->param_count == 0) {
             sb->csi_saved.row = sb->cursor_row;
             sb->csi_saved.col = sb->cursor_col;
             sb->csi_saved.pending_wrap = sb->pending_wrap;
@@ -1358,6 +1474,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             if (sb->cursor_col >= sb->cols) sb->cursor_col = sb->cols - 1;
             sb->pending_wrap = sb->csi_saved.pending_wrap;
             sb->has_base_cell = false;
+            sb->pending_zwj = false;
             t->generation++;
         }
         break;
@@ -1740,6 +1857,79 @@ static void handle_osc133(Terminal *t, const uint8_t *payload, size_t len)
     }
 }
 
+static void handle_osc9(Terminal *t, const uint8_t *payload, size_t plen)
+{
+    /* OSC 9;4;<state>[;<pct>] progress bar */
+    if (plen >= 2 && payload[0] == '4' && payload[1] == ';') {
+        size_t p = 2;
+        unsigned state = 0;
+        bool has_state = false;
+        while (p < plen && payload[p] >= '0' && payload[p] <= '9') {
+            has_state = true;
+            if (state < 100u)
+                state = state * 10u + (unsigned)(payload[p] - '0');
+            p++;
+        }
+        if (!has_state)
+            return;
+        if (state > TERM_PROGRESS_PAUSED)
+            state = TERM_PROGRESS_PAUSED;
+
+        uint8_t pct = (state == TERM_PROGRESS_NONE) ? 0u : t->progress_pct;
+        if (p < plen && payload[p] == ';') {
+            p++;
+            unsigned val = 0;
+            bool has_pct = false;
+            while (p < plen && payload[p] >= '0' && payload[p] <= '9') {
+                has_pct = true;
+                if (val < 1000u)
+                    val = val * 10u + (unsigned)(payload[p] - '0');
+                p++;
+            }
+            if (has_pct) {
+                if (val > 100u)
+                    val = 100u;
+                pct = (uint8_t)val;
+            }
+        }
+        if (state == TERM_PROGRESS_NONE)
+            pct = 0u;
+
+        if (t->progress_state != (uint8_t)state || t->progress_pct != pct) {
+            t->progress_state = (uint8_t)state;
+            t->progress_pct = pct;
+            t->generation++;
+        }
+        return;
+    }
+
+    if (!t->config.notify)
+        return;
+
+    char body[512 + 1];
+    (void)sanitize_utf8_text(payload, plen, body, 512);
+    t->config.notify(t->config.user, "", body);
+}
+
+static void handle_osc777(Terminal *t, const uint8_t *payload, size_t plen)
+{
+    if (!t->config.notify)
+        return;
+    if (plen < 7 || memcmp(payload, "notify;", 7) != 0)
+        return;
+    const uint8_t *rest = payload + 7;
+    size_t rlen = plen - 7;
+    const uint8_t *sep = memchr(rest, ';', rlen);
+    if (!sep)
+        return;
+
+    char title[256 + 1];
+    char body[512 + 1];
+    (void)sanitize_utf8_text(rest, (size_t)(sep - rest), title, 256);
+    (void)sanitize_utf8_text(sep + 1, (size_t)((rest + rlen) - (sep + 1)), body, 512);
+    t->config.notify(t->config.user, title, body);
+}
+
 static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool truncated)
 {
     Terminal *t = user;
@@ -1785,6 +1975,11 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
         return;
     }
 
+    if (cmd == 9) {
+        handle_osc9(t, payload, plen);
+        return;
+    }
+
     if (cmd == 10 || cmd == 11 || cmd == 12) {
         if (plen == 1 && payload[0] == '?') {
             uint32_t rgb = (cmd == 10) ? t->default_fg_rgb
@@ -1824,6 +2019,11 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
         return;
     }
 
+    if (cmd == 777) {
+        handle_osc777(t, payload, plen);
+        return;
+    }
+
     if (!t->config.title)
         return;
 
@@ -1836,6 +2036,118 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
     char out[TERM_MAX_TITLE_BYTES + 1];
     (void)sanitize_utf8_text(payload, plen, out, TERM_MAX_TITLE_BYTES);
     t->config.title(t->config.user, out);
+}
+
+static const char *lookup_xtgettcap(const char *name)
+{
+    if (strcmp(name, "TN") == 0)
+        return "xterm-256color";
+    if (strcmp(name, "RGB") == 0)
+        return "1";
+    if (strcmp(name, "Tc") == 0)
+        return "1";
+    if (strcmp(name, "colors") == 0)
+        return "256";
+    if (strcmp(name, "Smulx") == 0)
+        return "\x1b[4:%p1%dm";
+    if (strcmp(name, "Setulc") == 0)
+        return "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m";
+    if (strcmp(name, "Sync") == 0)
+        return "\x1b[?2026h";
+    if (strcmp(name, "Su") == 0)
+        return "1";
+    return NULL;
+}
+
+static void reply_xtgettcap_entry(Terminal *t, const char *hex_tok, size_t tok_len)
+{
+    if (tok_len == 0 || (tok_len & 1u) != 0 || tok_len > 256u)
+        return;
+
+    char name[129];
+    size_t nlen = tok_len / 2u;
+    for (size_t i = 0; i < nlen; i++) {
+        int hi = hex_val((uint8_t)hex_tok[i * 2u]);
+        int lo = hex_val((uint8_t)hex_tok[i * 2u + 1u]);
+        if (hi < 0 || lo < 0)
+            return;
+        name[i] = (char)((hi << 4) | lo);
+    }
+    name[nlen] = '\0';
+
+    const char *val = lookup_xtgettcap(name);
+    char reply[1024];
+    if (!val) {
+        int n = snprintf(reply, sizeof(reply), "\x1bP0+r%.*s\x1b\\", (int)tok_len, hex_tok);
+        if (n > 0 && (size_t)n < sizeof(reply))
+            send_reply(t, reply, (size_t)n);
+        return;
+    }
+
+    size_t vlen = strlen(val);
+    char hex_val_buf[512];
+    if (vlen * 2u >= sizeof(hex_val_buf))
+        return;
+    static const char hexdig[] = "0123456789abcdef";
+    for (size_t i = 0; i < vlen; i++) {
+        uint8_t b = (uint8_t)val[i];
+        hex_val_buf[i * 2u] = hexdig[(b >> 4) & 0x0Fu];
+        hex_val_buf[i * 2u + 1u] = hexdig[b & 0x0Fu];
+    }
+    hex_val_buf[vlen * 2u] = '\0';
+
+    int n = snprintf(reply, sizeof(reply), "\x1bP1+r%.*s=%s\x1b\\",
+                     (int)tok_len, hex_tok, hex_val_buf);
+    if (n > 0 && (size_t)n < sizeof(reply))
+        send_reply(t, reply, (size_t)n);
+}
+
+static void on_dcs_hook(void *user, const TerminalCsi *header)
+{
+    Terminal *t = user;
+    t->dcs_len = 0;
+    t->dcs_overflow = false;
+    t->dcs_xtgettcap = (header &&
+                        header->private_marker == 0 &&
+                        header->param_count == 0 &&
+                        header->intermediate_count == 1 &&
+                        header->intermediates[0] == '+' &&
+                        header->final_byte == 'q');
+}
+
+static void on_dcs_put(void *user, uint8_t byte)
+{
+    Terminal *t = user;
+    if (!t->dcs_xtgettcap || t->dcs_overflow)
+        return;
+    if (t->dcs_len < TERM_PARSER_MAX_STRING_LEN) {
+        t->dcs_buf[t->dcs_len++] = (char)byte;
+    } else {
+        t->dcs_overflow = true;
+    }
+}
+
+static void on_dcs_unhook(void *user)
+{
+    Terminal *t = user;
+    if (!t->dcs_xtgettcap)
+        return;
+    t->dcs_xtgettcap = false;
+    if (t->dcs_overflow || t->dcs_len == 0) {
+        t->dcs_len = 0;
+        t->dcs_overflow = false;
+        return;
+    }
+    t->dcs_buf[t->dcs_len] = '\0';
+    const char *p = t->dcs_buf;
+    const char *end = t->dcs_buf + t->dcs_len;
+    while (p < end) {
+        const char *semi = memchr(p, ';', (size_t)(end - p));
+        const char *tok_end = semi ? semi : end;
+        reply_xtgettcap_entry(t, p, (size_t)(tok_end - p));
+        p = semi ? (semi + 1) : end;
+    }
+    t->dcs_len = 0;
 }
 
 static void on_apc_dispatch(void *user, const uint8_t *data, size_t len, bool truncated)
@@ -1909,6 +2221,8 @@ Terminal *terminal_create(const TerminalConfig *config)
         return NULL;
     }
 
+    t->primary.graphemes_ptr = &t->graphemes;
+    t->alt.graphemes_ptr = &t->graphemes;
     t->active = &t->primary;
     t->alt_active = false;
     t->fg = TERM_COLOR_DEFAULT;
@@ -1936,6 +2250,10 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->focus_events = false;
     t->sync_output = false;
     t->reverse_video = false;
+    t->grapheme_mode = false;
+    t->declrm_mode = false;
+    t->progress_state = TERM_PROGRESS_NONE;
+    t->progress_pct = 0;
     t->generation = 1;
 
     TerminalParserCallbacks cbs = {
@@ -1944,9 +2262,9 @@ Terminal *terminal_create(const TerminalConfig *config)
         .esc_dispatch = on_esc_dispatch,
         .csi_dispatch = on_csi_dispatch,
         .osc_dispatch = on_osc_dispatch,
-        .dcs_hook = NULL,
-        .dcs_put = NULL,
-        .dcs_unhook = NULL,
+        .dcs_hook = on_dcs_hook,
+        .dcs_put = on_dcs_put,
+        .dcs_unhook = on_dcs_unhook,
         .apc_dispatch = on_apc_dispatch,
     };
     terminal_parser_init(&t->parser, &cbs, t);
@@ -2005,6 +2323,7 @@ void terminal_destroy(Terminal *t)
         return;
     terminal_parser_destroy(&t->parser);
     clear_hyperlinks(t);
+    grapheme_table_destroy(t->graphemes);
     gfx_destroy(t->gfx);
     free(t->tab_stops);
     screen_destroy(&t->primary);
@@ -2081,6 +2400,19 @@ bool terminal_reverse_video(const Terminal *t)
     return t ? t->reverse_video : false;
 }
 
+bool terminal_grapheme_mode(const Terminal *t)
+{
+    return t ? t->grapheme_mode : false;
+}
+
+void terminal_progress(const Terminal *t, uint8_t *out_state, uint8_t *out_pct)
+{
+    if (out_state)
+        *out_state = t ? t->progress_state : TERM_PROGRESS_NONE;
+    if (out_pct)
+        *out_pct = t ? t->progress_pct : 0u;
+}
+
 TermCursorStyle terminal_cursor_style(const Terminal *t)
 {
     return t ? t->cursor_style : TERM_CURSOR_BLOCK;
@@ -2096,6 +2428,12 @@ const char *terminal_hyperlink_uri(const Terminal *t, uint16_t id)
     if (!t || id == 0 || (size_t)id > t->hyperlink_count)
         return NULL;
     return t->hyperlink_uris[id - 1u];
+}
+
+size_t terminal_cell_utf8(const Terminal *t, const TerminalCell *cell, char *out, size_t cap)
+{
+    const GraphemeTable *gt = t ? t->graphemes : NULL;
+    return screen_cell_utf8(gt, cell, out, cap);
 }
 
 const char *terminal_cwd(const Terminal *t)
@@ -2239,4 +2577,13 @@ char *terminal_extract_text(const Terminal *t,
     if (!t)
         return NULL;
     return screen_extract_text(t->active, start_row, start_col, end_row, end_col);
+}
+
+char *terminal_extract_rect(const Terminal *t,
+                            int start_abs_row, int start_col,
+                            int end_abs_row, int end_col)
+{
+    if (!t)
+        return NULL;
+    return screen_extract_rect(t->active, start_abs_row, start_col, end_abs_row, end_col);
 }

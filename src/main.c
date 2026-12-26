@@ -1,6 +1,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
+#include <fcntl.h>
 #include <locale.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -8,8 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include "terminal/cli.h"
 #include "terminal/config.h"
 #include "terminal/frontend.h"
 #include "terminal/pty.h"
@@ -26,8 +29,11 @@ typedef struct {
     TerminalAppConfig cfg;
     char cfg_path[1024];
     char integration_dir[1024];
+    bool has_cli_config_file;
     float base_font_size;
     bool inspector_open;
+    bool has_notified;
+    Uint64 last_notify_ms;
     uint8_t *drain_buf;
     bool running;
     bool io_wakeup;
@@ -149,6 +155,9 @@ static TermRenderOverlays make_overlays(const TermApp *app)
     TermRenderOverlays ov = {
         .hover_pane_id = app->input.hover_pane_id,
         .hover_hyperlink_id = app->input.hover_hyperlink_id,
+        .hover_url_abs_row = app->input.hover_url_abs_row,
+        .hover_url_start_col = app->input.hover_url_start_col,
+        .hover_url_end_col = app->input.hover_url_end_col,
         .hover_tab_close_idx = app->input.hover_tab_close_idx,
         .hover_tab_plus = app->input.hover_tab_plus,
         .tab_drag_active = app->input.tab_drag_active,
@@ -157,6 +166,70 @@ static TermRenderOverlays make_overlays(const TermApp *app)
         .ctx_menu = &app->input.ctx_menu,
     };
     return ov;
+}
+
+static void spawn_detached_exec(const char *path, char *const argv[], bool use_path)
+{
+    pid_t pid = fork();
+    if (pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+    } else if (pid == 0) {
+        (void)setsid();
+        pid_t grand = fork();
+        if (grand == 0) {
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) close(null_fd);
+            }
+            if (use_path) {
+                execvp(path, argv);
+            } else {
+                execv(path, argv);
+            }
+            _exit(127);
+        }
+        _exit(0);
+    }
+}
+
+static void spawn_new_window(const char *cwd)
+{
+    char exe_path[4096];
+    ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (n <= 0) return;
+    exe_path[n] = '\0';
+
+    if (cwd && cwd[0] == '/') {
+        char *const argv[] = { "terminal", "--working-directory", (char *)cwd, NULL };
+        spawn_detached_exec(exe_path, argv, false);
+    } else {
+        char *const argv[] = { "terminal", NULL };
+        spawn_detached_exec(exe_path, argv, false);
+    }
+}
+
+static void pane_notify_cb(void *user, const char *title, const char *body)
+{
+    TermPane *pane = (TermPane *)user;
+    if (!pane || !pane->app) return;
+    TermApp *app = (TermApp *)pane->app;
+    if (!app->cfg.desktop_notifications) return;
+
+    Uint64 now = SDL_GetTicks();
+    if (app->has_notified && (now - app->last_notify_ms) < TERM_NOTIFY_MIN_INTERVAL_MS) {
+        return;
+    }
+    app->has_notified = true;
+    app->last_notify_ms = now;
+
+    const char *t = (title && title[0] != '\0') ? title : "Native Terminal";
+    const char *b = body ? body : "";
+    char *const argv[] = { "notify-send", "-a", "Native Terminal", "--", (char *)t, (char *)b, NULL };
+    spawn_detached_exec("notify-send", argv, true);
 }
 
 static void pane_reply_cb(void *user, const uint8_t *data, size_t len)
@@ -211,6 +284,10 @@ static void destroy_pane(TermPane *pane, void *user)
         if (app->input.hover_pane_id == pane->id) {
             app->input.hover_pane_id = 0;
             app->input.hover_hyperlink_id = 0;
+            app->input.hover_url_abs_row = -1;
+            app->input.hover_url_start_col = -1;
+            app->input.hover_url_end_col = -1;
+            app->input.hover_url_uri[0] = '\0';
             window_set_cursor_kind(&app->win, TERM_CURSOR_KIND_DEFAULT);
         }
         if (app->input.mouse_drag_pane == pane) {
@@ -292,6 +369,7 @@ static TermPane *create_pane_from_pty(TermApp *app, TerminalPty *pty, int cols, 
         .reply = pane_reply_cb,
         .title = pane_title_cb,
         .clipboard_write = pane_clipboard_write_cb,
+        .notify = pane_notify_cb,
         .default_fg_rgb = app->cfg.fg,
         .default_bg_rgb = app->cfg.bg,
         .default_cursor_rgb = app->cfg.cursor,
@@ -657,10 +735,18 @@ static void handle_action(TermApp *app, TermAction act)
         break;
     case TERM_ACTION_RELOAD_CONFIG: {
         TerminalAppConfig reloaded;
-        if (config_load_default(&reloaded, app->cfg_path, sizeof(app->cfg_path))) {
+        bool ok = false;
+        if (app->has_cli_config_file && app->cfg_path[0] != '\0') {
+            config_init_defaults(&reloaded);
+            ok = config_load_file(&reloaded, app->cfg_path);
+        } else {
+            ok = config_load_default(&reloaded, app->cfg_path, sizeof(app->cfg_path));
+        }
+        if (ok) {
             app->cfg = reloaded;
             app->base_font_size = app->cfg.font_size;
             (void)SDL_SetWindowOpacity(app->win.window, app->cfg.opacity);
+            (void)font_set_color_emoji(&app->font, app->cfg.color_emoji);
             (void)font_reload(&app->font, app->cfg.font_path, app->cfg.font_size,
                               app->win.display_scale);
             sync_all_pane_colors(app);
@@ -724,6 +810,19 @@ static void handle_action(TermApp *app, TermAction act)
     case TERM_ACTION_PROMPT_NEXT:
         jump_prompt(app, +1);
         break;
+    case TERM_ACTION_ZOOM_PANE:
+        if (workspace_toggle_zoom(&app->ws)) {
+            input_reset_layout_refs(&app->input);
+            sync_pane_sizes(app);
+        }
+        break;
+    case TERM_ACTION_NEW_WINDOW: {
+        TermPane *active = workspace_active_pane(&app->ws);
+        char cwd[TERM_MAX_CWD_BYTES];
+        const char *wd = pane_current_cwd(active, cwd, sizeof(cwd)) ? cwd : NULL;
+        spawn_new_window(wd);
+        break;
+    }
     case TERM_ACTION_NONE:
         break;
     }
@@ -838,10 +937,37 @@ static void dispatch_event(TermApp *app, const SDL_Event *ev)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     setlocale(LC_CTYPE, "");
     signal(SIGPIPE, SIG_IGN);
+
+    TerminalCliOpts cli;
+    if (!cli_parse(argc, argv, &cli)) {
+        fprintf(stderr, "terminal: %s\n", cli.error[0] ? cli.error : "invalid arguments");
+        return 1;
+    }
+    switch (cli.action) {
+    case TERM_CLI_HELP:
+        cli_print_help(stdout);
+        return 0;
+    case TERM_CLI_VERSION:
+        cli_print_version(stdout);
+        return 0;
+    case TERM_CLI_LIST_THEMES:
+        config_list_themes(stdout);
+        return 0;
+    case TERM_CLI_EXIT_OK:
+        return 0;
+    case TERM_CLI_EXIT_ERR:
+        fprintf(stderr, "terminal: %s\n", cli.error[0] ? cli.error : "invalid arguments");
+        return 1;
+    case TERM_CLI_SHOW_CONFIG:
+    case TERM_CLI_VALIDATE_CONFIG:
+    case TERM_CLI_RUN:
+    default:
+        break;
+    }
 
     TermApp app;
     memset(&app, 0, sizeof(app));
@@ -850,7 +976,62 @@ int main(void)
     renderer_init(&app.rs);
     input_ctx_init(&app.input);
 
-    (void)config_load_default(&app.cfg, app.cfg_path, sizeof(app.cfg_path));
+    bool cfg_ok = false;
+    if (cli.config_file && cli.config_file[0] != '\0') {
+        config_init_defaults(&app.cfg);
+        snprintf(app.cfg_path, sizeof(app.cfg_path), "%s", cli.config_file);
+        app.has_cli_config_file = true;
+        cfg_ok = config_load_file(&app.cfg, cli.config_file);
+        if (!cfg_ok) {
+            fprintf(stderr, "terminal: failed to load config '%s'\n", cli.config_file);
+            renderer_destroy(&app.rs);
+            input_ctx_destroy(&app.input);
+            return 1;
+        }
+    } else {
+        cfg_ok = config_load_default(&app.cfg, app.cfg_path, sizeof(app.cfg_path));
+        if (!cfg_ok && cli.action == TERM_CLI_VALIDATE_CONFIG) {
+            fprintf(stderr, "terminal: failed to load config '%s'\n", app.cfg_path);
+            renderer_destroy(&app.rs);
+            input_ctx_destroy(&app.input);
+            return 1;
+        }
+    }
+
+    if (cli.theme && cli.theme[0] != '\0') {
+        if (!config_apply_theme(&app.cfg, cli.theme)) {
+            fprintf(stderr, "terminal: unknown theme '%s' (use --list-themes)\n", cli.theme);
+            renderer_destroy(&app.rs);
+            input_ctx_destroy(&app.input);
+            return 1;
+        }
+    }
+    if (cli.has_font_size) {
+        float fs = cli.font_size;
+        if (fs < TERM_CFG_MIN_FONT_SIZE) fs = TERM_CFG_MIN_FONT_SIZE;
+        if (fs > TERM_CFG_MAX_FONT_SIZE) fs = TERM_CFG_MAX_FONT_SIZE;
+        app.cfg.font_size = fs;
+    }
+    if (cli.has_opacity) {
+        float op = cli.opacity;
+        if (op < TERM_CFG_MIN_OPACITY) op = TERM_CFG_MIN_OPACITY;
+        if (op > TERM_CFG_MAX_OPACITY) op = TERM_CFG_MAX_OPACITY;
+        app.cfg.opacity = op;
+    }
+
+    if (cli.action == TERM_CLI_VALIDATE_CONFIG) {
+        fprintf(stdout, "config valid: %s\n", app.cfg_path[0] ? app.cfg_path : "(defaults)");
+        renderer_destroy(&app.rs);
+        input_ctx_destroy(&app.input);
+        return 0;
+    }
+    if (cli.action == TERM_CLI_SHOW_CONFIG) {
+        config_print_effective(&app.cfg, stdout);
+        renderer_destroy(&app.rs);
+        input_ctx_destroy(&app.input);
+        return 0;
+    }
+
     app.base_font_size = app.cfg.font_size;
     discover_shell_integration_dir(app.integration_dir, sizeof(app.integration_dir));
 
@@ -859,9 +1040,10 @@ int main(void)
         .cols = 80,
         .rows = 24,
         .shell_path = (app.cfg.shell[0] != '\0') ? app.cfg.shell : NULL,
-        .working_dir = NULL,
+        .working_dir = (cli.working_dir && cli.working_dir[0] != '\0') ? cli.working_dir : NULL,
         .shell_integration = app.cfg.shell_integration,
         .integration_dir = (app.integration_dir[0] != '\0') ? app.integration_dir : NULL,
+        .exec_argv = cli.exec_argv,
     };
     int pty_err = 0;
     TerminalPty *initial_pty = pty_spawn_ex(&init_opts, &pty_err);
@@ -876,7 +1058,7 @@ int main(void)
     bool sdl_inited = false;
     bool ttf_inited = false;
 
-    if (!SDL_SetAppMetadata("Native Terminal", "0.5.0",
+    if (!SDL_SetAppMetadata("Native Terminal", "0.6.0",
                             "io.github.mahdi_hajizadh.Terminal")) {
         fprintf(stderr, "terminal: SDL_SetAppMetadata warning: %s\n", SDL_GetError());
     }
@@ -906,7 +1088,8 @@ int main(void)
         goto cleanup;
     }
 
-    if (!window_create(&app.win, "terminal", app.cfg.window_width, app.cfg.window_height)) {
+    const char *init_title = (cli.title && cli.title[0] != '\0') ? cli.title : "terminal";
+    if (!window_create(&app.win, init_title, app.cfg.window_width, app.cfg.window_height)) {
         goto cleanup;
     }
     (void)SDL_SetWindowOpacity(app.win.window, app.cfg.opacity);
@@ -915,6 +1098,7 @@ int main(void)
                    app.cfg.font_size, app.win.display_scale)) {
         goto cleanup;
     }
+    (void)font_set_color_emoji(&app.font, app.cfg.color_emoji);
 
     app.drain_buf = malloc(TERMINAL_IO_DRAIN_MAX);
     if (!app.drain_buf) {

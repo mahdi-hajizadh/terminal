@@ -25,6 +25,13 @@ static void fuzz_clip(void *user, const char *utf8_text, size_t len)
     (void)len;
 }
 
+static void fuzz_notify(void *user, const char *title, const char *body)
+{
+    (void)user;
+    (void)title;
+    (void)body;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static int locale_init = 0;
@@ -49,6 +56,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .reply = fuzz_reply,
         .title = fuzz_title,
         .clipboard_write = fuzz_clip,
+        .notify = fuzz_notify,
         .default_fg_rgb = 0xE6E6E6u,
         .default_bg_rgb = 0x1A1A1Au,
         .default_cursor_rgb = 0xFFFFFFu,
@@ -82,6 +90,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         int total = terminal_scrollback_count(t) + sc->rows;
         char *txt = terminal_extract_text(t, 0, 0, total - 1, sc->columns - 1);
         free(txt);
+        char *rect = terminal_extract_rect(t, 0, 0, total - 1, sc->columns - 1);
+        free(rect);
+
+        char ubuf[64];
+        (void)terminal_cell_utf8(t, &sc->lines[0].cells[0], ubuf, sizeof(ubuf));
+        (void)terminal_grapheme_mode(t);
+        uint8_t pstate = 0, ppct = 0;
+        terminal_progress(t, &pstate, &ppct);
 
         TerminalSearchMatch matches[8];
         (void)terminal_search(t, "a", false, matches, 8);

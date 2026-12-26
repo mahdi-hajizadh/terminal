@@ -25,17 +25,20 @@ extern "C" {
 #define TERM_GLYPH_CACHE_BUCKETS  8192u
 #define TERM_RUN_CACHE_CAP        256u
 #define TERM_RUN_CACHE_BUCKETS    512u
+#define TERM_EMOJI_CACHE_CAP      256u
+#define TERM_EMOJI_CACHE_BUCKETS  512u
 #define TERM_GFX_CACHE_CAP        256u
 #define TERM_FRAME_INTERVAL_MS    16u
 #define TERM_CURSOR_BLINK_MS      530u
 #define TERM_SYNC_TIMEOUT_MS      200u
 #define TERM_BELL_FLASH_MS        120u
+#define TERM_NOTIFY_MIN_INTERVAL_MS 1000u
 #define TERM_MAX_TABS             16
 #define TERM_MAX_TOTAL_PANES      64
 #define TERM_TAB_BAR_LOGICAL_H    28
 #define TERM_SEARCH_BAR_LOGICAL_H 30
 #define TERM_SEARCH_MAX_QUERY     255
-#define TERM_CTX_MENU_COUNT       10
+#define TERM_CTX_MENU_COUNT       11
 
 /* Glyph style bits for font caches */
 #define TERM_FONT_STYLE_BOLD   (1u << 0)
@@ -87,6 +90,20 @@ typedef struct TermRunEntry {
     struct TermRunEntry *lru_next;
 } TermRunEntry;
 
+typedef struct TermEmojiEntry {
+    uint64_t hash;
+    char utf8[64];
+    size_t len;
+    int pixel_pt_size;
+    SDL_Texture *texture;
+    int tex_w;
+    int tex_h;
+    bool empty;
+    struct TermEmojiEntry *hash_next;
+    struct TermEmojiEntry *lru_prev;
+    struct TermEmojiEntry *lru_next;
+} TermEmojiEntry;
+
 typedef struct {
     SDL_Renderer *renderer;
     TTF_Font *regular;
@@ -96,6 +113,10 @@ typedef struct {
     bool bold_is_synthetic;
     bool italic_is_synthetic;
     bool bold_italic_is_synthetic;
+
+    /* Dedicated color emoji face (NotoColorEmoji.ttf). May be NULL. */
+    TTF_Font *emoji_face;
+    bool color_emoji;
 
     /* Dedicated Arabic/Persian primary faces (with monospace fallback) for
      * accurate HarfBuzz RTL shaping in SDL3_ttf. May be NULL if unavailable. */
@@ -146,6 +167,12 @@ typedef struct {
     TermRunEntry *run_lru_head;
     TermRunEntry *run_lru_tail;
     size_t run_cache_count;
+
+    /* Un-tinted full-color RGBA emoji texture LRU cache */
+    TermEmojiEntry *emoji_buckets[TERM_EMOJI_CACHE_BUCKETS];
+    TermEmojiEntry *emoji_lru_head;
+    TermEmojiEntry *emoji_lru_tail;
+    size_t emoji_cache_count;
 } TermFont;
 
 bool font_init(TermFont *font,
@@ -155,6 +182,7 @@ bool font_init(TermFont *font,
                float display_scale);
 bool font_set_scale(TermFont *font, float display_scale);
 bool font_set_base_size(TermFont *font, float base_pt);
+bool font_set_color_emoji(TermFont *font, bool enabled);
 bool font_reload(TermFont *font, const char *font_path_override, float base_pt, float display_scale);
 void font_clear_cache(TermFont *font);
 void font_reset_atlas(TermFont *font);
@@ -171,6 +199,16 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
                                         size_t len,
                                         uint8_t style,
                                         bool is_rtl);
+
+const TermEmojiEntry *font_get_emoji(TermFont *font,
+                                     const char *utf8,
+                                     size_t len);
+
+static inline bool font_is_emoji_codepoint(uint32_t cp)
+{
+    return cp >= 0x1F000u ||
+           (cp >= 0x2600u && cp <= 0x27BFu);
+}
 
 /* --------------------------------------------------------------------------
  * Window & geometry (src/frontend/window.c)
@@ -235,6 +273,7 @@ void window_destroy(TermWindow *win);
 typedef struct {
     bool active;        /* mouse drag in progress */
     bool has_selection; /* valid highlighted range exists */
+    bool rectangular;   /* Alt+Drag column block selection */
     int anchor_abs_row;
     int anchor_col;     /* logical column */
     int end_abs_row;
@@ -286,8 +325,10 @@ typedef struct TermPane {
     bool bell_flashing;
     Uint64 bell_flash_until_ms;
 
-    /* Last observed Kitty graphics generation for redraw detection */
+    /* Last observed Kitty graphics generation & OSC 9;4 progress for redraw */
     uint64_t last_gfx_gen;
+    uint8_t last_prog_state;
+    uint8_t last_prog_pct;
 
     /* Geometry assigned by workspace_compute_layout() (in window pixels) */
     SDL_Rect px_rect;
@@ -320,6 +361,7 @@ typedef struct TermLayoutNode {
 typedef struct {
     TermLayoutNode *root;
     TermPane *active_pane;
+    TermPane *zoomed_pane;
     int pane_count;
 } TermTab;
 
@@ -364,6 +406,8 @@ void workspace_select_tab(TermWorkspace *ws, int index);
 void workspace_cycle_tab(TermWorkspace *ws, int delta);
 bool workspace_focus_direction(TermWorkspace *ws, int dx, int dy);
 void workspace_focus_pane(TermWorkspace *ws, TermPane *pane);
+bool workspace_toggle_zoom(TermWorkspace *ws);
+bool workspace_is_zoomed(const TermWorkspace *ws);
 
 TermPane *workspace_pane_at_pixel(TermWorkspace *ws, int px_x, int px_y);
 TermPane *workspace_find_pane_by_id(TermWorkspace *ws, uint64_t pane_id);
@@ -483,6 +527,9 @@ typedef struct {
 typedef struct {
     uint64_t hover_pane_id;
     uint16_t hover_hyperlink_id;
+    int hover_url_abs_row;
+    int hover_url_start_col;
+    int hover_url_end_col;
     int hover_tab_close_idx;
     bool hover_tab_plus;
     bool tab_drag_active;
@@ -551,7 +598,9 @@ typedef enum {
     TERM_ACTION_TOGGLE_INSPECTOR,
     TERM_ACTION_CYCLE_THEME,
     TERM_ACTION_CLEAR_SCROLLBACK,
-    TERM_ACTION_RESET_TERMINAL
+    TERM_ACTION_RESET_TERMINAL,
+    TERM_ACTION_ZOOM_PANE,
+    TERM_ACTION_NEW_WINDOW
 } TermActionKind;
 
 typedef struct {
@@ -591,9 +640,13 @@ typedef struct {
     /* Pending action emitted by mouse handlers (tab +, x, middle-click, menu) */
     TermAction pending_action;
 
-    /* OSC 8 hyperlink hover tracking */
+    /* OSC 8 hyperlink & plain-text URL hover tracking */
     uint64_t hover_pane_id;
     uint16_t hover_hyperlink_id;
+    int hover_url_abs_row;
+    int hover_url_start_col;
+    int hover_url_end_col;
+    char hover_url_uri[TERM_MAX_URI_BYTES + 1];
     BidiLineLayout bidi_scratch;
 } TermInputCtx;
 

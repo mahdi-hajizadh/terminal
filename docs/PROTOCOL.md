@@ -1,6 +1,6 @@
-# Terminal Protocol Support (v0.5.0)
+# Terminal Protocol Support (v0.6.0)
 
-`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.5.0`. This document lists the DEC ANSI, XTerm, OSC, and Kitty sequences implemented as of v0.5.0 and remaining gaps.
+`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.6.0`. This document lists the DEC ANSI, XTerm, DCS, OSC, and Kitty sequences implemented as of v0.6.0 and remaining gaps.
 
 ## Parser Rules
 
@@ -23,10 +23,10 @@
 | Byte | Name | Behavior |
 |---|---|---|
 | `0x07` | BEL | Terminates `OSC` strings; otherwise increments monotonic `bell_count` (triggers optional 120 ms visual bell flash when `bell_visual = true`; no audible bell) |
-| `0x08` | BS | Move cursor left 1 column (stops at col 0; clears pending wrap) |
+| `0x08` | BS | Move cursor left 1 column (stops at active left margin; clears pending wrap) |
 | `0x09` | HT | Advance to next programmable tab stop (default 8-col stops) |
 | `0x0A` / `0x0B` / `0x0C` | LF / VT / FF | Line feed (scrolls active region if at bottom margin) |
-| `0x0D` | CR | Move cursor to column 0 (clears pending wrap) |
+| `0x0D` | CR | Move cursor to active left margin (clears pending wrap) |
 | `0x0E` / `0x0F` | SO / SI | Select G1 / G0 charset |
 
 ### Tab Stops
@@ -38,19 +38,20 @@
 | `CSI 3 g` | TBC | Clear all tab stops |
 | `CSI Pn I` / `CSI Pn Z` | CHT / CBT | Forward / backward `n` tab stops |
 
-### Cursor Movement, Style & Save/Restore
+### Cursor Movement, Style, Margins & Save/Restore
 
 | Sequence | Name | Behavior |
 |---|---|---|
-| `CSI Pn A/B/C/D` | CUU/CUD/CUF/CUB | Cursor up/down/forward/backward |
+| `CSI Pn A/B/C/D` | CUU/CUD/CUF/CUB | Cursor up/down/forward/backward (clamped to active margins) |
 | `CSI Pn e` / `CSI Pn a` | VPR / HPR | Relative vertical / horizontal movement |
-| `CSI Pn E/F` | CNL / CPL | Next / previous line, column 0 |
-| `CSI Pn G` / `CSI Pn \`` | CHA / HPA | Horizontal absolute (1-based) |
+| `CSI Pn E/F` | CNL / CPL | Next / previous line, active left margin |
+| `CSI Pn G` / `CSI Pn \`` | CHA / HPA | Horizontal absolute (1-based; origin-relative under `DECOM` + `?69`) |
 | `CSI Pn d` | VPA | Vertical absolute (1-based; origin-relative under `DECOM`) |
 | `CSI Pr ; Pc H/f` | CUP / HVP | Cursor position (1-based; origin-relative under `DECOM`) |
 | `CSI Ps SP q` | DECSCUSR | `0`/`1` blinking block, `2` steady block (default), `3` blinking underline, `4` steady underline, `5` blinking bar, `6` steady bar |
 | `ESC 7` / `ESC 8` | DECSC / DECRC | Save/restore cursor, pending wrap, SGR attrs, underline style/color, hyperlink, charsets, `DECOM` |
-| `CSI s` / `CSI u` | SCOSC / SCORC | Save/restore cursor position and pending wrap (separate slot) |
+| `CSI s` / `CSI u` | SCOSC / SCORC | Save/restore cursor position and pending wrap (when `?69` is **off**) |
+| `CSI Pl ; Pr s` | DECSLRM | Set left/right margins `[Pl, Pr]` (1-based, requires `left < right`) and home cursor (when `?69` is **on**) |
 
 ### Erase, Edit, Reset & Modes
 
@@ -58,16 +59,16 @@
 |---|---|---|
 | `CSI Ps J` | ED | `0` cursor→end, `1` start→cursor, `2` entire screen, `3` clear scrollback (+ prune graphics) |
 | `CSI Ps K` | EL | `0` cursor→end, `1` start→cursor, `2` entire line |
-| `CSI Pn X/ @/P/L/M` | ECH/ICH/DCH/IL/DL | Erase/insert/delete chars or lines (follows **BCE**) |
+| `CSI Pn X/@/P/L/M` | ECH/ICH/DCH/IL/DL | Erase/insert/delete chars or lines (follows **BCE** and respects `DECSLRM` margins) |
 | `CSI Pn b` | REP | Repeat preceding graphic character `n` times |
 | `CSI 4 h` / `CSI 4 l` | IRM | Insert / Replace mode |
-| `ESC c` | RIS | Full reset (screen, scrollback, graphics, hyperlinks, kbd stack, modes, tab stops, SGR, cursor style) |
-| `CSI ! p` | DECSTR | Soft reset (modes, scroll region, kbd stack, SGR, charsets, saved cursor) |
-| `ESC # 8` | DECALN | Fill screen with `'E'` |
+| `ESC c` | RIS | Full reset (screen, scrollback, grapheme store, graphics, hyperlinks, kbd stack, margins, modes, tab stops, SGR, cursor style) |
+| `CSI ! p` | DECSTR | Soft reset (modes, scroll & horizontal margins, kbd stack, SGR, charsets, saved cursor) |
+| `ESC # 8` | DECALN | Fill screen with `'E'` (resets horizontal margins) |
 
 ### Scrolling
 
-`CSI Pt ; Pb r` (`DECSTBM`), `CSI Pn S` (`SU`), `CSI Pn T` (`SD`), `ESC D` (`IND`), `ESC M` (`RI`), `ESC E` (`NEL`).
+`CSI Pt ; Pb r` (`DECSTBM`), `CSI Pn S` (`SU`), `CSI Pn T` (`SD`), `ESC D` (`IND`), `ESC M` (`RI`), `ESC E` (`NEL`) — all respect active `DECSLRM` horizontal margins when `?69` is set.
 
 ### SGR Attributes & Colors (`CSI ... m`)
 
@@ -89,22 +90,30 @@
 | `?7` | DECAWM | Auto-wrap with deferred pending wrap |
 | `?9` | X10 mouse | Button press only |
 | `?25` | DECTCEM | Cursor visibility |
+| `?69` | DECLRMM | Left/right margin mode (`CSI Pl ; Pr s` sets horizontal margins; disabled resets margins to `[0, cols-1]`) |
 | `?1000` | Normal mouse | Press, release, wheel |
 | `?1002` | Button-event mouse | Press, release, wheel, drag motion |
 | `?1003` | Any-event mouse | All mouse motion |
 | `?1004` | Focus events | `ESC[I` / `ESC[O` on window, mouse-click, and keyboard tab/pane switches |
 | `?1006` | SGR mouse | `CSI < Pb ; Px ; Py M/m` (else X10 clamped to 223) |
-| `?1049` | Alt screen | Primary ↔ alternate screen (separate kbd stack, no scrollback/reflow) |
+| `?1049` | Alt screen | Primary ↔ alternate screen (separate kbd stack, no scrollback/reflow; resets horizontal margins on enter) |
 | `?2004` | Bracketed paste | `ESC[200~` .. `ESC[201~` |
 | `?2026` | Synchronized output | Holds redraws until `l` (ESU); 200 ms safety ceiling |
+| `?2027` | Grapheme clusters | Mode 2027 grapheme cluster reporting/grouping (ZWJ, RI flags, skin tones, VS16 width promotion) |
 
 Holding `Shift` bypasses active mouse tracking for local selection and scrollback scrolling.
 
 ### Mode & Window Queries (`DECRQM`, `CSI 18 t`)
 
-- `CSI ? Ps $ p` (DEC private `DECRQM`) → `ESC[?Ps;Pm$y` where `Pm` = `1` (set), `2` (reset), `0` (unrecognized). Reports `?1`, `?5`, `?6`, `?7`, `?9`, `?25`, `?1000`, `?1002`, `?1003`, `?1004`, `?1006`, `?1049`, `?2004`, `?2026`.
+- `CSI ? Ps $ p` (DEC private `DECRQM`) → `ESC[?Ps;Pm$y` where `Pm` = `1` (set), `2` (reset), `0` (unrecognized). Reports `?1`, `?5`, `?6`, `?7`, `?9`, `?25`, `?69`, `?1000`, `?1002`, `?1003`, `?1004`, `?1006`, `?1049`, `?2004`, `?2026`, `?2027`.
 - `CSI Ps $ p` (ANSI `DECRQM`) → `ESC[Ps;Pm$y`. Reports ANSI mode `4` (`IRM`).
 - `CSI 18 t` (window text area size query) → `ESC[8;<rows>;<cols>t`.
+
+### Device Control Strings (`DCS`)
+
+- **`XTGETTCAP` (`DCS + q <hex>;... ST`, 4096 B cap):** Decodes hex-encoded terminfo capability names and replies:
+  - Found: `ESC P 1 + r <hex>=<hex-val> ESC \` for `TN` (`xterm-256color`), `RGB` (`1`), `Tc` (`1`), `colors` (`256`), `Smulx` (`\E[4:%p1%dm`), `Setulc` (`\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m`), `Sync` (`\E[?2026h`), `Su` (`1`).
+  - Unknown: `ESC P 0 + r <hex> ESC \`.
 
 ### Kitty Keyboard Protocol
 
@@ -124,22 +133,17 @@ When active (`flags != 0`), `input.c` encodes disambiguated keys (`CSI codepoint
 Supports direct (`t=d`), file (`t=f`), temp-file (`t=t`), and POSIX shared-memory (`t=s`) transmission mediums:
 
 - Payload format: `ESC _ G key=val,...;base64 ESC \`
-- Mediums:
-  - `t=d` (default): inline base64 data.
-  - `t=f`: base64 file path (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, `<= 16 MiB` before `pread()`); supports `S` (size) and `O` (offset).
-  - `t=t`: same checks as `t=f`, plus unlinks after closing only if regular, no `/../` traversal, under `/tmp/` or `$TMPDIR/`, and containing `"tty-graphics-protocol"`.
-  - `t=s`: single-segment POSIX shm name starting with `/`, `shm_open(O_RDONLY | O_CLOEXEC)` + `S_ISREG`/`<= 16 MiB` + `pread()` (supports `S`/`O`) + `shm_unlink()`.
-- Actions: `a=t` (transmit), `a=T` (transmit + display; `C=1` keeps cursor in place), `a=p` (put placement), `a=d` (`a`/`A` all, `i`/`I` id, `c`/`C` cursor, `y`/`Y` row, `x`/`X` col, `z`/`Z` z-index), `a=q` (query → `ESC_Gi=<id>;OKESC\` unless `q=1`/`q=2`).
+- Mediums: `t=d` (inline), `t=f` (`O_NOFOLLOW`, `S_ISREG`, `<= 16 MiB`, `S`/`O`), `t=t` (same + safe unlink under `/tmp/` or `$TMPDIR/` containing `"tty-graphics-protocol"`), `t=s` (`shm_open` + `S`/`O` + `shm_unlink`).
+- Actions: `a=t`, `a=T` (`C=1` keeps cursor), `a=p`, `a=d` (`a`/`A`, `i`/`I`, `c`/`C`, `y`/`Y`, `x`/`X`, `z`/`Z`), `a=q`.
 - Source sub-rectangle cropping: `x`/`y`/`w`/`h` on `a=T`/`a=p` (clamped against image dimensions; `0` means full image).
-- Formats: `f=24` (RGB→RGBA), `f=32` (RGBA), `f=100` (PNG via `libpng`), compression `o=z` (zlib inflate).
-- Chunking: `m=1` accumulates chunks up to `16 MiB`; `m=0` finalizes.
+- Formats: `f=24`, `f=32`, `f=100` (`libpng`), compression `o=z` (zlib), chunking `m=1`/`m=0`.
 - Limits: max `4096x4096`, max `64 MiB` RGBA store (LRU eviction), max `1024` placements.
 
 ### Character Sets, Keypad & Device Queries
 
 - `ESC ( B` / `ESC ) B` (ASCII), `ESC ( 0` / `ESC ) 0` (DEC Special Graphics).
 - `ESC =` / `ESC >` (`DECKPAM`/`DECKPNM` no-ops), `CSI 22 t` / `CSI 23 t` (ignored title stack).
-- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR`; `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.5.0 ESC \`.
+- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR` (origin-relative under `DECOM` + `?69`); `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.3.0 ESC \`.
 
 ### Operating System Commands (`OSC`)
 
@@ -150,19 +154,23 @@ Terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
 | `OSC 0 ; title` / `OSC 2 ; title` | Set window/tab title (UTF-8, C0/DEL/C1 stripped, capped at 512 bytes) |
 | `OSC 1 ; text` | Ignored |
 | `OSC 4 ; idx ; ?` | Query palette color (`0..15` synced via `terminal_set_palette_color`, `16..255` standard xterm cube/grayscale) → `ESC ] 4;idx;rgb:RRRR/GGGG/BBBB ESC \` |
-| `OSC 7 ; file://host/path` | Track active pane CWD (validates `file://`, URL-decodes `%XX`, strips C0/DEL/C1 without splitting UTF-8, capped at 4096 bytes; inherited by new tabs/splits) |
+| `OSC 7 ; file://host/path` | Track active pane CWD (validates `file://`, URL-decodes `%XX`, strips C0/DEL/C1 without splitting UTF-8, capped at 4096 bytes; inherited by new tabs/splits/windows) |
 | `OSC 8 ; params ; uri` | Hyperlink (allowlist `http://`, `https://`, `file://`, `mailto:`, control-stripped, 2048 B / 2048 entries; empty URI closes link) |
+| `OSC 9 ; 4 ; state [; pct]` | Progress bar: `state` clamped `0..4` (`0` none, `1` normal, `2` error, `3` indeterminate, `4` paused), `pct` clamped `0..100` (`state=0` clears pct) |
+| `OSC 9 ; body` | Desktop notification (sanitized, body ≤ 512 B; gated by `desktop_notifications`, rate-limited 1000 ms, `notify-send --`) |
 | `OSC 10 ; ?` / `11 ; ?` / `12 ; ?` | Query default fg / bg / cursor color → `ESC ] N;rgb:RRRR/GGGG/BBBB ESC \` |
 | `OSC 52 ; sel ; base64` | Clipboard write (strict Base64, max 1 MiB decoded, gated by `osc52_write`; `?` read query ignored by default) |
 | `OSC 133 ; A / B / C / D[;exit]` | Shell integration prompt/command/output/exit marks (preserved across reflow; enables `Ctrl+Shift+Up`/`Down` and `confirm_close_running`) |
+| `OSC 777 ; notify ; title ; body` | Desktop notification (sanitized, title ≤ 256 B, body ≤ 512 B; gated by `desktop_notifications`, rate-limited 1000 ms, `notify-send --`) |
 
-## Resize, BiDi & Ligatures
+## Resize, Grapheme Clusters, BiDi & Ligatures
 
-- **Reflow:** Primary screen unwraps/re-wraps soft-wrapped lines without phantom spaces, keeps `width == 2` intact (safe down to `1x1`), preserves `prompt_mark`/styles/hyperlinks, tracks cursor/`DECSC`/`CSI s`, and prunes scrolled-off Kitty placements. Alternate screen (`?1049`) truncates/pads.
+- **Grapheme clusters:** Up to `4096` unique clusters × `8` codepoints per terminal (`TERM_MAX_GRAPHEMES`, `TERM_MAX_GRAPHEME_CPS`). Handles ZWJ emoji (`👨‍👩‍👧‍👦`, `👩‍💻`), Regional Indicator pairs (`🇮🇷`), skin tone modifiers (`👍🏽`), and VS16 width promotion (`❤️`). Full UTF-8 extracted on both stream and rectangular copy (`terminal_extract_text` / `terminal_extract_rect`).
+- **Reflow:** Primary screen unwraps/re-wraps soft-wrapped lines without phantom spaces, keeps `width == 2` intact (safe down to `1x1`), preserves `prompt_mark`/styles/hyperlinks/`grapheme_id`, tracks cursor/`DECSC`/`CSI s`, resets `DECSLRM` margins, and prunes scrolled-off Kitty placements. Alternate screen (`?1049`) truncates/pads.
 - **BiDi:** FriBidi (`FRIBIDI_PAR_LTR`) + HarfBuzz/SDL3_ttf shaping in logical order preserving combining marks and ZWNJ (`U+200C`); pure LTR/ASCII/CJK lines bypass FriBidi.
 - **Ligatures:** When `ligatures = true`, contiguous LTR operator runs of length `2..8` with identical style/hyperlink/underline attributes are shaped via HarfBuzz (`TTF_DIRECTION_LTR`); normal ASCII cells remain on the batched GPU glyph atlas.
 
-## Known Gaps (Not in v0.5.0)
+## Known Gaps (Not in v0.6.0)
 
 - Sixel graphics protocol.
 - Audible bell.

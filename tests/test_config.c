@@ -65,6 +65,9 @@ static void test_defaults(void)
     CHECK(cfg.confirm_close_running == true);
     CHECK(cfg.bold_is_bright == false);
     CHECK(cfg.bell_visual == true);
+    CHECK(cfg.desktop_notifications == true);
+    CHECK(cfg.detect_urls == true);
+    CHECK(cfg.color_emoji == true);
     CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
     CHECK(cfg.window_width == TERM_CFG_DEFAULT_WINDOW_WIDTH);
     CHECK(cfg.window_height == TERM_CFG_DEFAULT_WINDOW_HEIGHT);
@@ -408,6 +411,26 @@ static void test_booleans_strings_and_clamping(void)
         "window_height = 12.5\n"));
     CHECK(cfg.window_width == 1024);
     CHECK(cfg.window_height == 640);
+
+    /* v0.6.0 flags: desktop_notifications, detect_urls, color_emoji */
+    CHECK(config_parse_string(&cfg,
+        "desktop_notifications = false\n"
+        "detect_urls = no\n"
+        "color_emoji = 0\n"));
+    CHECK(cfg.desktop_notifications == false);
+    CHECK(cfg.detect_urls == false);
+    CHECK(cfg.color_emoji == false);
+
+    CHECK(config_parse_string(&cfg,
+        "desktop_notifications = yes\n"
+        "detect_urls = 1\n"
+        "color_emoji = TRUE\n"
+        "desktop_notifications = maybe\n"
+        "detect_urls = nope\n"
+        "color_emoji = invalid\n"));
+    CHECK(cfg.desktop_notifications == true);
+    CHECK(cfg.detect_urls == true);
+    CHECK(cfg.color_emoji == true);
 }
 
 static void test_keybinds(void)
@@ -430,6 +453,8 @@ static void test_keybinds(void)
         "keybind = ctrl+shift+return=clear_scrollback\n"
         "keybind = ctrl+shift+pgup=prompt_prev\n"
         "keybind = ctrl+shift+pgdn=prompt_next\n"
+        "keybind = ctrl+shift+z=zoom_pane\n"
+        "keybind = ctrl+shift+n=new_window\n"
         "keybind = \"ctrl+shift+k=search\"\n"
         /* Later override & noop unbind */
         "keybind = ctrl+shift+t=split_down\n"
@@ -448,7 +473,7 @@ static void test_keybinds(void)
         "keybind = ctrl+thiskeynameiswaytoolongtofitin24bytes=new_tab\n";
 
     CHECK(config_parse_string(&cfg, ini));
-    CHECK(cfg.keybind_count == 16);
+    CHECK(cfg.keybind_count == 18);
 
     bool matched = false;
     TermKeybindAction act;
@@ -508,6 +533,13 @@ static void test_keybinds(void)
 
     act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "k", &matched);
     CHECK(matched && act == TERM_KB_SEARCH);
+
+    /* v0.6.0 actions */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "Z", &matched);
+    CHECK(matched && act == TERM_KB_ZOOM_PANE);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "N", &matched);
+    CHECK(matched && act == TERM_KB_NEW_WINDOW);
 
     /* NULL/empty safety */
     matched = true;
@@ -679,6 +711,164 @@ static void test_file_and_xdg_resolution(void)
     (void)rmdir(dir);
 }
 
+static void test_list_themes_and_effective_roundtrip(void)
+{
+    const char *expected_themes[] = {
+        "charcoal", "dracula", "gruvbox", "tokyo-night", "light",
+        "catppuccin-mocha", "nord", "one-dark", "solarized-dark", "rose-pine",
+        "kanagawa", "everforest", "ayu-dark", "monokai-pro", "github-dark"
+    };
+    const size_t n_themes = sizeof(expected_themes) / sizeof(expected_themes[0]);
+
+    /* NULL safety */
+    config_list_themes(NULL);
+    TerminalAppConfig def;
+    config_init_defaults(&def);
+    config_print_effective(NULL, stdout);
+    config_print_effective(&def, NULL);
+
+    /* config_list_themes prints all 15 built-in themes, one per line */
+    char *themes_buf = NULL;
+    size_t themes_len = 0;
+    FILE *mf = open_memstream(&themes_buf, &themes_len);
+    CHECK(mf != NULL);
+    config_list_themes(mf);
+    CHECK(fclose(mf) == 0);
+    CHECK(themes_buf != NULL);
+
+    size_t count = 0;
+    char *p = themes_buf;
+    while (*p != '\0') {
+        char *nl = strchr(p, '\n');
+        CHECK(nl != NULL);
+        *nl = '\0';
+        CHECK(count < n_themes);
+        CHECK(strcmp(p, expected_themes[count]) == 0);
+        count++;
+        p = nl + 1;
+    }
+    CHECK(count == n_themes);
+    free(themes_buf);
+
+    /* config_print_effective round-trip back through config_parse_string */
+    TerminalAppConfig src;
+    config_init_defaults(&src);
+    CHECK(config_parse_string(&src,
+        "theme = tokyo-night\n"
+        "font_path = \"/usr/share/fonts/My Font #1.ttf\"\n"
+        "font_size = 18.25\n"
+        "scrollback_lines = 25000\n"
+        "padding_x = 12\n"
+        "padding_y = 10\n"
+        "cursor_style = bar\n"
+        "cursor_blink = true\n"
+        "bidi_enabled = false\n"
+        "ligatures = false\n"
+        "confirm_multiline_paste = false\n"
+        "osc52_write = false\n"
+        "osc52_read = true\n"
+        "shell_integration = false\n"
+        "confirm_close_running = false\n"
+        "desktop_notifications = false\n"
+        "detect_urls = false\n"
+        "color_emoji = false\n"
+        "bold_is_bright = true\n"
+        "bell_visual = false\n"
+        "tab_bar_style = always\n"
+        "window_width = 1440\n"
+        "window_height = 900\n"
+        "opacity = 0.85\n"
+        "shell = /bin/zsh\n"
+        "background = #112233\n"
+        "foreground = #DDEEFF\n"
+        "cursor = #AABBCC\n"
+        "selection = #223344\n"
+        "accent = #FF55AA\n"
+        "tab_bg = #010203\n"
+        "tab_active_bg = #102030\n"
+        "pane_border = #405060\n"
+        "pane_active_border = #708090\n"
+        "color0 = #020304\n"
+        "color7 = #C0C1C2\n"
+        "color15 = #FAFAFB\n"
+        "keybind = ctrl+shift+enter=zoom_pane\n"
+        "keybind = ctrl+shift+n=new_window\n"
+        "keybind = ctrl++=zoom_in\n"
+        "keybind = ctrl+==zoom_in\n"
+        "keybind = alt+super+k=noop\n"));
+
+    char *eff_buf = NULL;
+    size_t eff_len = 0;
+    mf = open_memstream(&eff_buf, &eff_len);
+    CHECK(mf != NULL);
+    config_print_effective(&src, mf);
+    CHECK(fclose(mf) == 0);
+    CHECK(eff_buf != NULL && eff_len > 0);
+
+    TerminalAppConfig dst;
+    config_init_defaults(&dst);
+    CHECK(config_parse_string(&dst, eff_buf));
+    free(eff_buf);
+
+    /* Struct-level verification of all fields */
+    CHECK(strcmp(src.font_path, dst.font_path) == 0);
+    CHECK(float_near(src.font_size, dst.font_size));
+    CHECK(src.scrollback_lines == dst.scrollback_lines);
+    CHECK(src.padding_x == dst.padding_x);
+    CHECK(src.padding_y == dst.padding_y);
+    CHECK(src.cursor_style == dst.cursor_style);
+    CHECK(src.cursor_blink == dst.cursor_blink);
+    CHECK(src.bidi_enabled == dst.bidi_enabled);
+    CHECK(src.ligatures == dst.ligatures);
+    CHECK(src.confirm_multiline_paste == dst.confirm_multiline_paste);
+    CHECK(src.osc52_write == dst.osc52_write);
+    CHECK(src.osc52_read == dst.osc52_read);
+    CHECK(src.shell_integration == dst.shell_integration);
+    CHECK(src.confirm_close_running == dst.confirm_close_running);
+    CHECK(src.desktop_notifications == dst.desktop_notifications);
+    CHECK(src.detect_urls == dst.detect_urls);
+    CHECK(src.color_emoji == dst.color_emoji);
+    CHECK(src.bold_is_bright == dst.bold_is_bright);
+    CHECK(src.bell_visual == dst.bell_visual);
+    CHECK(src.tab_bar_style == dst.tab_bar_style);
+    CHECK(src.window_width == dst.window_width);
+    CHECK(src.window_height == dst.window_height);
+    CHECK(float_near(src.opacity, dst.opacity));
+    CHECK(strcmp(src.shell, dst.shell) == 0);
+    CHECK(strcmp(src.theme, dst.theme) == 0);
+    CHECK(src.keybind_count == dst.keybind_count);
+    for (int i = 0; i < src.keybind_count; i++) {
+        CHECK(src.keybinds[i].mods == dst.keybinds[i].mods);
+        CHECK(strcmp(src.keybinds[i].key, dst.keybinds[i].key) == 0);
+        CHECK(src.keybinds[i].action == dst.keybinds[i].action);
+    }
+    bool kb_matched = false;
+    CHECK(config_match_keybind(&dst, TERM_MOD_CTRL | TERM_MOD_SHIFT, "return", &kb_matched) == TERM_KB_ZOOM_PANE && kb_matched);
+    CHECK(config_match_keybind(&dst, TERM_MOD_CTRL | TERM_MOD_SHIFT, "n", &kb_matched) == TERM_KB_NEW_WINDOW && kb_matched);
+    CHECK(src.bg == dst.bg);
+    CHECK(src.fg == dst.fg);
+    CHECK(src.cursor == dst.cursor);
+    CHECK(src.selection == dst.selection);
+    CHECK(src.accent == dst.accent);
+    CHECK(src.tab_bg == dst.tab_bg);
+    CHECK(src.tab_active_bg == dst.tab_active_bg);
+    CHECK(src.pane_border == dst.pane_border);
+    CHECK(src.pane_active_border == dst.pane_active_border);
+    CHECK(memcmp(src.palette, dst.palette, sizeof(src.palette)) == 0);
+
+    /* Default config also round-trips identically */
+    eff_buf = NULL;
+    eff_len = 0;
+    mf = open_memstream(&eff_buf, &eff_len);
+    CHECK(mf != NULL);
+    config_print_effective(&def, mf);
+    CHECK(fclose(mf) == 0);
+    config_init_defaults(&dst);
+    CHECK(config_parse_string(&dst, eff_buf));
+    free(eff_buf);
+    CHECK(memcmp(&def, &dst, sizeof(def)) == 0);
+}
+
 int main(void)
 {
     test_defaults();
@@ -688,6 +878,7 @@ int main(void)
     test_keybinds();
     test_comments_whitespace_and_malformed();
     test_file_and_xdg_resolution();
+    test_list_themes_and_effective_roundtrip();
     printf("test_config: all tests passed\n");
     return 0;
 }

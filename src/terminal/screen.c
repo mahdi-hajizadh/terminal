@@ -20,6 +20,7 @@ static TerminalCell make_empty_cell(uint32_t bg)
     c.underline_color = TERM_COLOR_DEFAULT;
     c.attributes = 0;
     c.hyperlink_id = 0;
+    c.grapheme_id = 0;
     c.underline_style = TERM_ULINE_NONE;
     c.width = 1;
     return c;
@@ -34,8 +35,169 @@ static void clear_cell_keep_bg(TerminalCell *cell)
     cell->underline_color = TERM_COLOR_DEFAULT;
     cell->attributes = 0;
     cell->hyperlink_id = 0;
+    cell->grapheme_id = 0;
     cell->underline_style = TERM_ULINE_NONE;
     cell->width = 1;
+}
+
+static void get_margins(const ScreenBuffer *sb, int *out_ml, int *out_mr)
+{
+    int ml = sb->margin_left;
+    int mr = sb->margin_right;
+    if (ml < 0) ml = 0;
+    if (mr < 0 || mr >= sb->cols) mr = sb->cols - 1;
+    if (ml > mr) {
+        ml = 0;
+        mr = sb->cols - 1;
+    }
+    *out_ml = ml;
+    *out_mr = mr;
+}
+
+static bool is_full_width_margins(const ScreenBuffer *sb)
+{
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    return (ml == 0 && mr == sb->cols - 1);
+}
+
+static bool is_zwj(uint32_t cp)
+{
+    return cp == 0x200Du;
+}
+
+static bool is_vs16(uint32_t cp)
+{
+    return cp == 0xFE0Fu;
+}
+
+static bool is_skin_tone_mod(uint32_t cp)
+{
+    return cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+}
+
+static bool is_regional_indicator(uint32_t cp)
+{
+    return cp >= 0x1F1E6u && cp <= 0x1F1FFu;
+}
+
+static bool can_vs16_widen(uint32_t cp)
+{
+    return (cp >= 0x2000u || cp == 0x00A9u || cp == 0x00AEu);
+}
+
+void grapheme_table_destroy(GraphemeTable *gt)
+{
+    free(gt);
+}
+
+void grapheme_table_clear(GraphemeTable *gt)
+{
+    if (!gt)
+        return;
+    memset(gt, 0, sizeof(*gt));
+}
+
+static uint32_t grapheme_hash(const uint32_t *cps, uint8_t len)
+{
+    uint32_t h = 2166136261u;
+    for (uint8_t i = 0; i < len; i++) {
+        h ^= cps[i];
+        h *= 16777619u;
+    }
+    h ^= (uint32_t)len;
+    h *= 16777619u;
+    return h;
+}
+
+static void grapheme_rebuild_buckets(GraphemeTable *gt)
+{
+    memset(gt->buckets, 0, sizeof(gt->buckets));
+    for (uint16_t i = 0; i < gt->count; i++) {
+        uint32_t mask = TERM_GRAPHEME_BUCKETS - 1u;
+        uint32_t slot = grapheme_hash(gt->entries[i].cps, gt->entries[i].len) & mask;
+        while (gt->buckets[slot] != 0)
+            slot = (slot + 1u) & mask;
+        gt->buckets[slot] = (uint16_t)(i + 1u);
+    }
+}
+
+static uint16_t grapheme_intern(ScreenBuffer *sb, const uint32_t *cps, uint8_t len)
+{
+    if (!sb || !sb->graphemes_ptr || len == 0)
+        return 0;
+    if (len > TERM_MAX_GRAPHEME_CPS)
+        len = (uint8_t)TERM_MAX_GRAPHEME_CPS;
+
+    GraphemeTable *gt = *sb->graphemes_ptr;
+    if (!gt) {
+        gt = calloc(1, sizeof(*gt));
+        if (!gt)
+            return 0;
+        *sb->graphemes_ptr = gt;
+    }
+
+    uint32_t mask = TERM_GRAPHEME_BUCKETS - 1u;
+    uint32_t slot = grapheme_hash(cps, len) & mask;
+    while (gt->buckets[slot] != 0) {
+        uint16_t id = gt->buckets[slot];
+        const GraphemeEntry *e = &gt->entries[id - 1u];
+        if (e->len == len && memcmp(e->cps, cps, (size_t)len * sizeof(uint32_t)) == 0)
+            return id;
+        slot = (slot + 1u) & mask;
+    }
+
+    uint16_t idx;
+    if (gt->count < TERM_MAX_GRAPHEMES) {
+        idx = gt->count++;
+        gt->entries[idx].len = len;
+        memcpy(gt->entries[idx].cps, cps, (size_t)len * sizeof(uint32_t));
+        gt->buckets[slot] = (uint16_t)(idx + 1u);
+    } else {
+        idx = gt->next_evict;
+        gt->next_evict = (uint16_t)((gt->next_evict + 1u) % TERM_MAX_GRAPHEMES);
+        gt->entries[idx].len = len;
+        memcpy(gt->entries[idx].cps, cps, (size_t)len * sizeof(uint32_t));
+        grapheme_rebuild_buckets(gt);
+    }
+    return (uint16_t)(idx + 1u);
+}
+
+static uint8_t cell_get_cps(const GraphemeTable *gt, const TerminalCell *cell,
+                            uint32_t out[TERM_MAX_GRAPHEME_CPS])
+{
+    if (!cell || cell->codepoint == 0)
+        return 0;
+    if (cell->grapheme_id > 0 && gt && cell->grapheme_id <= gt->count) {
+        const GraphemeEntry *e = &gt->entries[cell->grapheme_id - 1u];
+        uint8_t n = e->len;
+        if (n > TERM_MAX_GRAPHEME_CPS)
+            n = (uint8_t)TERM_MAX_GRAPHEME_CPS;
+        memcpy(out, e->cps, (size_t)n * sizeof(uint32_t));
+        return n;
+    }
+    uint8_t n = 0;
+    out[n++] = cell->codepoint;
+    for (int k = 0; k < 2 && n < TERM_MAX_GRAPHEME_CPS; k++) {
+        if (cell->combining[k] != 0)
+            out[n++] = cell->combining[k];
+    }
+    return n;
+}
+
+static bool cell_append_cp(ScreenBuffer *sb, TerminalCell *cell, uint32_t cp)
+{
+    const GraphemeTable *gt = (sb && sb->graphemes_ptr) ? *sb->graphemes_ptr : NULL;
+    uint32_t cps[TERM_MAX_GRAPHEME_CPS];
+    uint8_t n = cell_get_cps(gt, cell, cps);
+    if (n == 0 || n >= TERM_MAX_GRAPHEME_CPS)
+        return false;
+    cps[n++] = cp;
+    uint16_t id = grapheme_intern(sb, cps, n);
+    if (id == 0)
+        return false;
+    cell->grapheme_id = id;
+    return true;
 }
 
 int terminal_char_width(uint32_t codepoint)
@@ -44,6 +206,10 @@ int terminal_char_width(uint32_t codepoint)
         return -1;
     if (codepoint <= 0x7Eu)
         return 1;
+    if (codepoint == 0x200Cu || codepoint == 0x200Du ||
+        codepoint == 0xFE0Eu || codepoint == 0xFE0Fu ||
+        codepoint == 0x20E3u)
+        return 0;
     if (codepoint == 0xFFFDu)
         return 1;
     if (codepoint > (uint32_t)INT_MAX)
@@ -127,6 +293,8 @@ bool screen_init(ScreenBuffer *sb, int cols, int rows, int scrollback_cap)
     sb->rows = rows;
     sb->scroll_top = 0;
     sb->scroll_bottom = rows - 1;
+    sb->margin_left = 0;
+    sb->margin_right = cols - 1;
 
     sb->lines = calloc((size_t)rows, sizeof(TerminalLine));
     if (!sb->lines)
@@ -241,6 +409,8 @@ bool screen_resize(ScreenBuffer *sb, int new_cols, int new_rows)
     sb->rows = new_rows;
     sb->scroll_top = 0;
     sb->scroll_bottom = new_rows - 1;
+    sb->margin_left = 0;
+    sb->margin_right = new_cols - 1;
 
     if (sb->cursor_col >= new_cols)
         sb->cursor_col = new_cols - 1;
@@ -257,6 +427,7 @@ bool screen_resize(ScreenBuffer *sb, int new_cols, int new_rows)
 
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
     screen_mark_all_dirty(sb);
     return true;
 }
@@ -729,6 +900,8 @@ bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
     sb->rows = new_rows;
     sb->scroll_top = 0;
     sb->scroll_bottom = new_rows - 1;
+    sb->margin_left = 0;
+    sb->margin_right = new_cols - 1;
 
     sb->cursor_row = cur_out_row - live_start;
     sb->cursor_col = cur_out_col;
@@ -738,6 +911,7 @@ bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
     if (sb->cursor_col >= new_cols) sb->cursor_col = new_cols - 1;
     sb->pending_wrap = cur_out_pw;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 
     sb->saved.row = saved_out_row - live_start;
     sb->saved.col = saved_out_col;
@@ -842,21 +1016,44 @@ void screen_scroll_up(ScreenBuffer *sb, int top, int bottom, int count,
     if (count > height)
         count = height;
 
-    bool to_sb = save_to_scrollback && (top == 0) && (sb->sb_cap > 0);
-
-    for (int step = 0; step < count; step++) {
-        TerminalLine evicted = sb->lines[top];
-        for (int r = top; r < bottom; r++) {
-            sb->lines[r] = sb->lines[r + 1];
-            sb->lines[r].dirty = true;
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    if (ml == 0 && mr == sb->cols - 1) {
+        bool to_sb = save_to_scrollback && (top == 0) && (sb->sb_cap > 0);
+        for (int step = 0; step < count; step++) {
+            TerminalLine evicted = sb->lines[top];
+            for (int r = top; r < bottom; r++) {
+                sb->lines[r] = sb->lines[r + 1];
+                sb->lines[r].dirty = true;
+            }
+            sb->lines[bottom] = evicted;
+            if (to_sb)
+                push_scrollback(sb, &sb->lines[bottom], bg);
+            else
+                screen_fill_line(&sb->lines[bottom], sb->cols, bg);
         }
-        sb->lines[bottom] = evicted;
-        if (to_sb)
-            push_scrollback(sb, &sb->lines[bottom], bg);
-        else
-            screen_fill_line(&sb->lines[bottom], sb->cols, bg);
+    } else {
+        int span = mr - ml + 1;
+        TerminalCell empty = make_empty_cell(bg);
+        for (int step = 0; step < count; step++) {
+            for (int r = top; r < bottom; r++) {
+                break_wide_at(&sb->lines[r], sb->cols, ml);
+                break_wide_at(&sb->lines[r], sb->cols, mr);
+                break_wide_at(&sb->lines[r + 1], sb->cols, ml);
+                break_wide_at(&sb->lines[r + 1], sb->cols, mr);
+                memcpy(&sb->lines[r].cells[ml], &sb->lines[r + 1].cells[ml],
+                       (size_t)span * sizeof(TerminalCell));
+                sb->lines[r].dirty = true;
+            }
+            break_wide_at(&sb->lines[bottom], sb->cols, ml);
+            break_wide_at(&sb->lines[bottom], sb->cols, mr);
+            for (int x = ml; x <= mr; x++)
+                sb->lines[bottom].cells[x] = empty;
+            sb->lines[bottom].dirty = true;
+        }
     }
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_scroll_down(ScreenBuffer *sb, int top, int bottom, int count,
@@ -875,16 +1072,40 @@ void screen_scroll_down(ScreenBuffer *sb, int top, int bottom, int count,
     if (count > height)
         count = height;
 
-    for (int step = 0; step < count; step++) {
-        TerminalLine evicted = sb->lines[bottom];
-        for (int r = bottom; r > top; r--) {
-            sb->lines[r] = sb->lines[r - 1];
-            sb->lines[r].dirty = true;
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    if (ml == 0 && mr == sb->cols - 1) {
+        for (int step = 0; step < count; step++) {
+            TerminalLine evicted = sb->lines[bottom];
+            for (int r = bottom; r > top; r--) {
+                sb->lines[r] = sb->lines[r - 1];
+                sb->lines[r].dirty = true;
+            }
+            sb->lines[top] = evicted;
+            screen_fill_line(&sb->lines[top], sb->cols, bg);
         }
-        sb->lines[top] = evicted;
-        screen_fill_line(&sb->lines[top], sb->cols, bg);
+    } else {
+        int span = mr - ml + 1;
+        TerminalCell empty = make_empty_cell(bg);
+        for (int step = 0; step < count; step++) {
+            for (int r = bottom; r > top; r--) {
+                break_wide_at(&sb->lines[r], sb->cols, ml);
+                break_wide_at(&sb->lines[r], sb->cols, mr);
+                break_wide_at(&sb->lines[r - 1], sb->cols, ml);
+                break_wide_at(&sb->lines[r - 1], sb->cols, mr);
+                memcpy(&sb->lines[r].cells[ml], &sb->lines[r - 1].cells[ml],
+                       (size_t)span * sizeof(TerminalCell));
+                sb->lines[r].dirty = true;
+            }
+            break_wide_at(&sb->lines[top], sb->cols, ml);
+            break_wide_at(&sb->lines[top], sb->cols, mr);
+            for (int x = ml; x <= mr; x++)
+                sb->lines[top].cells[x] = empty;
+            sb->lines[top].dirty = true;
+        }
     }
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 static void erase_range(TerminalLine *line, int cols, int from, int to_incl, uint32_t bg)
@@ -935,6 +1156,7 @@ void screen_erase_display(ScreenBuffer *sb, int mode, uint32_t bg)
         break;
     }
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_erase_line(ScreenBuffer *sb, int mode, uint32_t bg)
@@ -958,6 +1180,7 @@ void screen_erase_line(ScreenBuffer *sb, int mode, uint32_t bg)
         break;
     }
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_erase_chars(ScreenBuffer *sb, int count, uint32_t bg)
@@ -970,26 +1193,35 @@ void screen_erase_chars(ScreenBuffer *sb, int count, uint32_t bg)
     erase_range(&sb->lines[sb->cursor_row], sb->cols, sb->cursor_col, end, bg);
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_insert_chars(ScreenBuffer *sb, int count, uint32_t bg)
 {
     if (!sb || count <= 0)
         return;
-    TerminalLine *line = &sb->lines[sb->cursor_row];
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
     int col = sb->cursor_col;
-    int max_n = sb->cols - col;
+    if (col < ml || col > mr)
+        return;
+
+    TerminalLine *line = &sb->lines[sb->cursor_row];
+    int right_end = mr + 1; /* exclusive */
+    int max_n = right_end - col;
     if (count > max_n)
         count = max_n;
 
     break_wide_at(line, sb->cols, col);
+    if (mr + 1 < sb->cols)
+        break_wide_at(line, sb->cols, mr);
 
-    if (col + count < sb->cols) {
+    if (col + count < right_end) {
         memmove(&line->cells[col + count], &line->cells[col],
-                (size_t)(sb->cols - col - count) * sizeof(TerminalCell));
-        /* If right edge cut a wide char, clear it. */
-        if (line->cells[sb->cols - 1].width == 2)
-            clear_cell_keep_bg(&line->cells[sb->cols - 1]);
+                (size_t)(right_end - col - count) * sizeof(TerminalCell));
+        /* If right margin edge cut a wide char, clear it. */
+        if (line->cells[mr].width == 2)
+            clear_cell_keep_bg(&line->cells[mr]);
     }
 
     TerminalCell empty = make_empty_cell(bg);
@@ -1000,36 +1232,46 @@ void screen_insert_chars(ScreenBuffer *sb, int count, uint32_t bg)
     line->dirty = true;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_delete_chars(ScreenBuffer *sb, int count, uint32_t bg)
 {
     if (!sb || count <= 0)
         return;
-    TerminalLine *line = &sb->lines[sb->cursor_row];
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
     int col = sb->cursor_col;
-    int max_n = sb->cols - col;
+    if (col < ml || col > mr)
+        return;
+
+    TerminalLine *line = &sb->lines[sb->cursor_row];
+    int right_end = mr + 1; /* exclusive */
+    int max_n = right_end - col;
     if (count > max_n)
         count = max_n;
 
     break_wide_at(line, sb->cols, col);
-    if (col + count < sb->cols)
+    if (col + count < right_end)
         break_wide_at(line, sb->cols, col + count - 1);
+    if (mr + 1 < sb->cols)
+        break_wide_at(line, sb->cols, mr);
 
-    int remain = sb->cols - col - count;
+    int remain = right_end - col - count;
     if (remain > 0) {
         memmove(&line->cells[col], &line->cells[col + count],
                 (size_t)remain * sizeof(TerminalCell));
     }
 
     TerminalCell empty = make_empty_cell(bg);
-    for (int x = sb->cols - count; x < sb->cols; x++)
+    for (int x = right_end - count; x < right_end; x++)
         line->cells[x] = empty;
 
     line->wrapped = false;
     line->dirty = true;
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_insert_lines(ScreenBuffer *sb, int count, uint32_t bg)
@@ -1038,9 +1280,14 @@ void screen_insert_lines(ScreenBuffer *sb, int count, uint32_t bg)
         return;
     if (sb->cursor_row < sb->scroll_top || sb->cursor_row > sb->scroll_bottom)
         return;
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    if (sb->cursor_col < ml || sb->cursor_col > mr)
+        return;
     screen_scroll_down(sb, sb->cursor_row, sb->scroll_bottom, count, bg);
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 void screen_delete_lines(ScreenBuffer *sb, int count, uint32_t bg)
@@ -1049,17 +1296,27 @@ void screen_delete_lines(ScreenBuffer *sb, int count, uint32_t bg)
         return;
     if (sb->cursor_row < sb->scroll_top || sb->cursor_row > sb->scroll_bottom)
         return;
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    if (sb->cursor_col < ml || sb->cursor_col > mr)
+        return;
     screen_scroll_up(sb, sb->cursor_row, sb->scroll_bottom, count, false, bg);
     sb->pending_wrap = false;
     sb->has_base_cell = false;
+    sb->pending_zwj = false;
 }
 
 static void advance_wrap_line(ScreenBuffer *sb, bool save_to_scrollback, uint32_t erase_bg)
 {
-    sb->lines[sb->cursor_row].wrapped = true;
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    bool in_margins = (sb->cursor_col <= mr);
+    if (is_full_width_margins(sb))
+        sb->lines[sb->cursor_row].wrapped = true;
     sb->lines[sb->cursor_row].dirty = true;
-    sb->cursor_col = 0;
+    sb->cursor_col = in_margins ? ml : 0;
     sb->pending_wrap = false;
+    sb->pending_zwj = false;
 
     if (sb->cursor_row == sb->scroll_bottom) {
         screen_scroll_up(sb, sb->scroll_top, sb->scroll_bottom, 1,
@@ -1069,30 +1326,78 @@ static void advance_wrap_line(ScreenBuffer *sb, bool save_to_scrollback, uint32_
     }
 }
 
-static void attach_combining(ScreenBuffer *sb, uint32_t cp)
+static int get_base_cell_col(const ScreenBuffer *sb)
 {
     if (!sb->has_base_cell)
-        return;
+        return -1;
 
     int base_col;
     if (sb->pending_wrap) {
-        base_col = sb->cols - 1;
+        base_col = sb->cursor_col;
     } else if (sb->cursor_col > 0) {
         base_col = sb->cursor_col - 1;
     } else {
-        return;
+        return -1;
     }
 
-    TerminalLine *line = &sb->lines[sb->cursor_row];
-    if (base_col >= 0 && line->cells[base_col].width == 0 && base_col > 0)
+    const TerminalLine *line = &sb->lines[sb->cursor_row];
+    if (base_col >= sb->cols)
+        return -1;
+    if (line->cells[base_col].width == 0 && base_col > 0)
         base_col--;
 
     if (base_col < 0 || base_col >= sb->cols)
+        return -1;
+    const TerminalCell *base = &line->cells[base_col];
+    if (base->codepoint == 0 || base->width == 0)
+        return -1;
+    return base_col;
+}
+
+static void promote_cell_wide(ScreenBuffer *sb, int base_col, int right_bound,
+                              bool auto_wrap)
+{
+    TerminalLine *line = &sb->lines[sb->cursor_row];
+    TerminalCell *base = &line->cells[base_col];
+    if (base->width != 1 || base_col + 1 > right_bound)
         return;
 
-    TerminalCell *base = &line->cells[base_col];
-    if (base->codepoint == 0 || base->width == 0)
+    break_wide_at(line, sb->cols, base_col + 1);
+    base->width = 2;
+
+    TerminalCell cont = make_empty_cell(base->background);
+    cont.foreground = base->foreground;
+    cont.underline_color = base->underline_color;
+    cont.attributes = base->attributes;
+    cont.hyperlink_id = base->hyperlink_id;
+    cont.underline_style = base->underline_style;
+    cont.width = 0;
+    line->cells[base_col + 1] = cont;
+
+    if (base_col + 2 > right_bound) {
+        sb->cursor_col = right_bound;
+        if (auto_wrap)
+            sb->pending_wrap = true;
+    } else {
+        sb->cursor_col = base_col + 2;
+        sb->pending_wrap = false;
+    }
+}
+
+static void attach_combining(ScreenBuffer *sb, uint32_t cp)
+{
+    int base_col = get_base_cell_col(sb);
+    if (base_col < 0)
         return;
+
+    TerminalLine *line = &sb->lines[sb->cursor_row];
+    TerminalCell *base = &line->cells[base_col];
+
+    if (base->grapheme_id != 0) {
+        if (cell_append_cp(sb, base, cp))
+            line->dirty = true;
+        return;
+    }
 
     if (base->combining[0] == 0) {
         base->combining[0] = cp;
@@ -1101,7 +1406,7 @@ static void attach_combining(ScreenBuffer *sb, uint32_t cp)
         base->combining[1] = cp;
         line->dirty = true;
     }
-    /* Marks beyond two are dropped. */
+    /* Marks beyond two are dropped on non-grapheme cells. */
 }
 
 void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
@@ -1118,27 +1423,112 @@ void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
     if (w < 0)
         return; /* Explicitly handle wcwidth() < 0; never cast to uint8_t */
 
+    int ml, mr;
+    get_margins(sb, &ml, &mr);
+    int right_bound = (sb->cursor_col <= mr) ? mr : (sb->cols - 1);
+
+    /* ZWJ continuation: merge next emoji/codepoint into the preceding cluster. */
+    if (sb->pending_zwj && sb->has_base_cell && !is_zwj(cp)) {
+        sb->pending_zwj = false;
+        int base_col = get_base_cell_col(sb);
+        if (base_col >= 0) {
+            TerminalLine *line = &sb->lines[sb->cursor_row];
+            TerminalCell *base = &line->cells[base_col];
+            (void)cell_append_cp(sb, base, cp);
+            if (base->width == 1 && w == 2)
+                promote_cell_wide(sb, base_col, right_bound, auto_wrap);
+            line->dirty = true;
+            sb->has_base_cell = true;
+            return;
+        }
+    }
+
+    /* ZWJ (U+200D): attach to preceding base cell and wait for next emoji. */
+    if (is_zwj(cp)) {
+        int base_col = get_base_cell_col(sb);
+        if (base_col >= 0) {
+            TerminalLine *line = &sb->lines[sb->cursor_row];
+            if (cell_append_cp(sb, &line->cells[base_col], cp)) {
+                line->dirty = true;
+                sb->pending_zwj = true;
+            } else {
+                sb->pending_zwj = false;
+            }
+        }
+        return;
+    }
+
+    /* Variation Selector-16 (U+FE0F): attach and promote emoji width 1->2 if room. */
+    if (is_vs16(cp)) {
+        int base_col = get_base_cell_col(sb);
+        if (base_col >= 0) {
+            TerminalLine *line = &sb->lines[sb->cursor_row];
+            TerminalCell *base = &line->cells[base_col];
+            (void)cell_append_cp(sb, base, cp);
+            if (base->width == 1 && can_vs16_widen(base->codepoint))
+                promote_cell_wide(sb, base_col, right_bound, auto_wrap);
+            line->dirty = true;
+        }
+        return;
+    }
+
+    /* Fitzpatrick skin tone modifier (U+1F3FB..U+1F3FF). */
+    if (is_skin_tone_mod(cp)) {
+        int base_col = get_base_cell_col(sb);
+        if (base_col >= 0) {
+            TerminalLine *line = &sb->lines[sb->cursor_row];
+            TerminalCell *base = &line->cells[base_col];
+            if (base->codepoint >= 0x2000u) {
+                (void)cell_append_cp(sb, base, cp);
+                line->dirty = true;
+                return;
+            }
+        }
+    }
+
+    /* Regional Indicator pair (flags like 🇮🇷): merge when preceding cell has exactly 1 RI. */
+    if (is_regional_indicator(cp)) {
+        int base_col = get_base_cell_col(sb);
+        if (base_col >= 0) {
+            TerminalLine *line = &sb->lines[sb->cursor_row];
+            TerminalCell *base = &line->cells[base_col];
+            if (base->grapheme_id == 0 &&
+                base->combining[0] == 0 &&
+                base->combining[1] == 0 &&
+                is_regional_indicator(base->codepoint)) {
+                (void)cell_append_cp(sb, base, cp);
+                if (base->width == 1)
+                    promote_cell_wide(sb, base_col, right_bound, auto_wrap);
+                line->dirty = true;
+                return;
+            }
+        }
+    }
+
     if (w == 0) {
         attach_combining(sb, cp);
         return;
     }
 
-    if (w == 2 && sb->cols < 2)
-        return; /* Wide char cannot fit on a 1-column screen */
-
     if (sb->pending_wrap && auto_wrap) {
         advance_wrap_line(sb, save_to_scrollback, erase_bg);
+        right_bound = (sb->cursor_col <= mr) ? mr : (sb->cols - 1);
     } else if (sb->pending_wrap) {
         sb->pending_wrap = false;
     }
 
-    /* Wide char at last column wraps under DECAWM. */
-    if (w == 2 && sb->cursor_col == sb->cols - 1) {
+    int left_bound = (sb->cursor_col >= ml && sb->cursor_col <= mr) ? ml : 0;
+    if (w == 2 && (right_bound - left_bound + 1) < 2)
+        return; /* Wide char cannot fit in 1-column region */
+
+    /* Wide char at right margin wraps under DECAWM. */
+    if (w == 2 && sb->cursor_col == right_bound) {
         if (auto_wrap) {
             TerminalLine *cur = &sb->lines[sb->cursor_row];
             break_wide_at(cur, sb->cols, sb->cursor_col);
             cur->cells[sb->cursor_col] = make_empty_cell(erase_bg);
             advance_wrap_line(sb, save_to_scrollback, erase_bg);
+            right_bound = (sb->cursor_col <= mr) ? mr : (sb->cols - 1);
         } else {
             return;
         }
@@ -1163,6 +1553,7 @@ void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
     cell.underline_color = ul_color;
     cell.attributes = attrs;
     cell.hyperlink_id = hyperlink_id;
+    cell.grapheme_id = 0;
     cell.underline_style = ul_style;
     cell.width = (uint8_t)w;
     line->cells[col] = cell;
@@ -1180,9 +1571,10 @@ void screen_put_codepoint(ScreenBuffer *sb, uint32_t cp,
 
     line->dirty = true;
     sb->has_base_cell = true;
+    sb->pending_zwj = false;
 
-    if (col + w >= sb->cols) {
-        sb->cursor_col = sb->cols - 1;
+    if (col + w > right_bound) {
+        sb->cursor_col = right_bound;
         if (auto_wrap)
             sb->pending_wrap = true;
     } else {
@@ -1279,6 +1671,48 @@ static bool sb_push_utf8(StrBuf *b, uint32_t cp)
     return true;
 }
 
+size_t screen_cell_utf8(const GraphemeTable *gt, const TerminalCell *cell,
+                        char *out, size_t cap)
+{
+    if (!cell || cell->codepoint == 0) {
+        if (out && cap > 0)
+            out[0] = '\0';
+        return 0;
+    }
+
+    uint32_t cps[TERM_MAX_GRAPHEME_CPS];
+    uint8_t n = cell_get_cps(gt, cell, cps);
+    size_t total = 0;
+    size_t written = 0;
+
+    for (uint8_t i = 0; i < n; i++) {
+        char tmp[4];
+        size_t len = utf8_encode(cps[i], tmp);
+        if (out && cap > 0 && written + len < cap) {
+            memcpy(out + written, tmp, len);
+            written += len;
+        }
+        total += len;
+    }
+    if (out && cap > 0)
+        out[written] = '\0';
+    return total;
+}
+
+static bool sb_push_cell_utf8(StrBuf *b, const GraphemeTable *gt, const TerminalCell *cell)
+{
+    if (cell->codepoint == 0)
+        return sb_push_byte(b, ' ');
+
+    uint32_t cps[TERM_MAX_GRAPHEME_CPS];
+    uint8_t n = cell_get_cps(gt, cell, cps);
+    for (uint8_t i = 0; i < n; i++) {
+        if (!sb_push_utf8(b, cps[i]))
+            return false;
+    }
+    return true;
+}
+
 char *screen_extract_text(const ScreenBuffer *sb,
                           int start_row, int start_col,
                           int end_row, int end_col)
@@ -1286,6 +1720,7 @@ char *screen_extract_text(const ScreenBuffer *sb,
     if (!sb || sb->rows < 1 || sb->cols < 1)
         return NULL;
 
+    const GraphemeTable *gt = sb->graphemes_ptr ? *sb->graphemes_ptr : NULL;
     int total_rows = sb->sb_count + sb->rows;
     if (start_row < 0) start_row = 0;
     if (start_row >= total_rows) start_row = total_rows - 1;
@@ -1327,28 +1762,75 @@ char *screen_extract_text(const ScreenBuffer *sb,
             const TerminalCell *cell = &line->cells[c];
             if (cell->width == 0)
                 continue; /* skip wide-char continuation cell */
-            if (cell->codepoint == 0) {
-                if (!sb_push_byte(&out, ' ')) {
-                    free(out.data);
-                    return NULL;
-                }
-            } else {
-                if (!sb_push_utf8(&out, cell->codepoint)) {
-                    free(out.data);
-                    return NULL;
-                }
-                for (int k = 0; k < 2; k++) {
-                    if (cell->combining[k] != 0) {
-                        if (!sb_push_utf8(&out, cell->combining[k])) {
-                            free(out.data);
-                            return NULL;
-                        }
-                    }
-                }
+            if (!sb_push_cell_utf8(&out, gt, cell)) {
+                free(out.data);
+                return NULL;
             }
         }
 
         if (r < end_row && !line->wrapped) {
+            if (!sb_push_byte(&out, '\n')) {
+                free(out.data);
+                return NULL;
+            }
+        }
+    }
+
+    out.data[out.len] = '\0';
+    return out.data;
+}
+
+char *screen_extract_rect(const ScreenBuffer *sb,
+                          int start_abs_row, int start_col,
+                          int end_abs_row, int end_col)
+{
+    if (!sb || sb->rows < 1 || sb->cols < 1)
+        return NULL;
+
+    const GraphemeTable *gt = sb->graphemes_ptr ? *sb->graphemes_ptr : NULL;
+    int total_rows = sb->sb_count + sb->rows;
+    if (start_abs_row < 0) start_abs_row = 0;
+    if (start_abs_row >= total_rows) start_abs_row = total_rows - 1;
+    if (end_abs_row < 0) end_abs_row = 0;
+    if (end_abs_row >= total_rows) end_abs_row = total_rows - 1;
+
+    if (start_col < 0) start_col = 0;
+    if (start_col >= sb->cols) start_col = sb->cols - 1;
+    if (end_col < 0) end_col = 0;
+    if (end_col >= sb->cols) end_col = sb->cols - 1;
+
+    if (start_abs_row > end_abs_row) {
+        int tr = start_abs_row; start_abs_row = end_abs_row; end_abs_row = tr;
+    }
+    if (start_col > end_col) {
+        int tc = start_col; start_col = end_col; end_col = tc;
+    }
+
+    StrBuf out = {0};
+    if (!sb_reserve(&out, 0))
+        return NULL;
+
+    for (int r = start_abs_row; r <= end_abs_row; r++) {
+        const TerminalLine *line = screen_get_abs_line(sb, r);
+        if (line) {
+            int last = -1;
+            for (int c = end_col; c >= start_col; c--) {
+                if (line->cells[c].codepoint != 0) {
+                    last = c;
+                    break;
+                }
+            }
+            for (int c = start_col; c <= last; c++) {
+                const TerminalCell *cell = &line->cells[c];
+                if (cell->width == 0)
+                    continue;
+                if (!sb_push_cell_utf8(&out, gt, cell)) {
+                    free(out.data);
+                    return NULL;
+                }
+            }
+        }
+        if (r < end_abs_row) {
             if (!sb_push_byte(&out, '\n')) {
                 free(out.data);
                 return NULL;

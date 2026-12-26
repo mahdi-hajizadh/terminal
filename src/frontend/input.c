@@ -1,4 +1,5 @@
 #include "terminal/frontend.h"
+#include "terminal/url.h"
 
 #include <fcntl.h>
 #include <math.h>
@@ -22,6 +23,9 @@ void input_ctx_init(TermInputCtx *ctx)
     ctx->hover_tab_close_idx = -1;
     ctx->dragging_tab_idx = -1;
     ctx->ctx_menu.hover_idx = -1;
+    ctx->hover_url_abs_row = -1;
+    ctx->hover_url_start_col = -1;
+    ctx->hover_url_end_col = -1;
     bidi_layout_init(&ctx->bidi_scratch);
 }
 
@@ -355,6 +359,8 @@ static TermAction kb_action_to_term_action(TermInputCtx *ctx, TermKeybindAction 
     case TERM_KB_CYCLE_THEME:      return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
     case TERM_KB_CLEAR_SCROLLBACK: return (TermAction){ TERM_ACTION_CLEAR_SCROLLBACK, 0 };
     case TERM_KB_RESET_TERMINAL:   return (TermAction){ TERM_ACTION_RESET_TERMINAL, 0 };
+    case TERM_KB_ZOOM_PANE:        return (TermAction){ TERM_ACTION_ZOOM_PANE, 0 };
+    case TERM_KB_NEW_WINDOW:       return (TermAction){ TERM_ACTION_NEW_WINDOW, 0 };
     case TERM_KB_NOOP:
     case TERM_KB_NONE:
     default:                       return (TermAction){ TERM_ACTION_NONE, 0 };
@@ -577,11 +583,17 @@ static void pane_mouse_cell(const TermInputCtx *ctx,
 void input_copy_selection(TermInputCtx *ctx)
 {
     if (!ctx || !ctx->pane || !ctx->pane->term || !ctx->pane->sel.has_selection) return;
-    char *text = terminal_extract_text(ctx->pane->term,
-                                       ctx->pane->sel.anchor_abs_row,
-                                       ctx->pane->sel.anchor_col,
-                                       ctx->pane->sel.end_abs_row,
-                                       ctx->pane->sel.end_col);
+    char *text = ctx->pane->sel.rectangular
+                     ? terminal_extract_rect(ctx->pane->term,
+                                             ctx->pane->sel.anchor_abs_row,
+                                             ctx->pane->sel.anchor_col,
+                                             ctx->pane->sel.end_abs_row,
+                                             ctx->pane->sel.end_col)
+                     : terminal_extract_text(ctx->pane->term,
+                                             ctx->pane->sel.anchor_abs_row,
+                                             ctx->pane->sel.anchor_col,
+                                             ctx->pane->sel.end_abs_row,
+                                             ctx->pane->sel.end_col);
     if (text) {
         (void)SDL_SetClipboardText(text);
         free(text);
@@ -662,16 +674,17 @@ static void open_context_menu(TermInputCtx *ctx, uint64_t target_pane_id, int px
 static TermAction menu_index_to_action(int idx)
 {
     switch (idx) {
-    case 0: return (TermAction){ TERM_ACTION_COPY, 0 };
-    case 1: return (TermAction){ TERM_ACTION_PASTE, 0 };
-    case 2: return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
-    case 3: return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
-    case 4: return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
-    case 5: return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
-    case 6: return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
-    case 7: return (TermAction){ TERM_ACTION_CLEAR_SCROLLBACK, 0 };
-    case 8: return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
-    case 9: return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+    case 0:  return (TermAction){ TERM_ACTION_COPY, 0 };
+    case 1:  return (TermAction){ TERM_ACTION_PASTE, 0 };
+    case 2:  return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
+    case 3:  return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
+    case 4:  return (TermAction){ TERM_ACTION_ZOOM_PANE, 0 };
+    case 5:  return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+    case 6:  return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
+    case 7:  return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
+    case 8:  return (TermAction){ TERM_ACTION_CLEAR_SCROLLBACK, 0 };
+    case 9:  return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
+    case 10: return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
     default: return (TermAction){ TERM_ACTION_NONE, 0 };
     }
 }
@@ -714,10 +727,13 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
         switch (key) {
         case SDLK_C:      input_copy_selection(ctx); return none;
         case SDLK_V:      input_paste_clipboard(ctx); return none;
-        case SDLK_T:      return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
-        case SDLK_D:      return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
-        case SDLK_E:      return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
-        case SDLK_W:      return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+        case SDLK_T:        return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+        case SDLK_N:        return (TermAction){ TERM_ACTION_NEW_WINDOW, 0 };
+        case SDLK_D:        return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
+        case SDLK_E:        return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
+        case SDLK_W:        return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER: return (TermAction){ TERM_ACTION_ZOOM_PANE, 0 };
         case SDLK_R:      return (TermAction){ TERM_ACTION_RELOAD_CONFIG, 0 };
         case SDLK_F:      return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
         case SDLK_I:      return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
@@ -872,6 +888,28 @@ void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev)
  * Mouse: context menu, tab bar, split dividers, hyperlinks, mouse reporting
  * -------------------------------------------------------------------------- */
 
+static void clear_hover_link(TermInputCtx *ctx)
+{
+    if (ctx->hover_pane_id != 0 || ctx->hover_hyperlink_id != 0 ||
+        ctx->hover_url_abs_row != -1) {
+        ctx->hover_pane_id = 0;
+        ctx->hover_hyperlink_id = 0;
+        ctx->hover_url_abs_row = -1;
+        ctx->hover_url_start_col = -1;
+        ctx->hover_url_end_col = -1;
+        ctx->hover_url_uri[0] = '\0';
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
+    }
+}
+
+static const TerminalLine *pane_line_at_abs(const Terminal *term, int sb_count, int abs_row)
+{
+    if (abs_row >= sb_count) {
+        return terminal_get_line(term, 0, abs_row - sb_count);
+    }
+    return terminal_get_line(term, sb_count - abs_row, 0);
+}
+
 static void update_hover_state(TermInputCtx *ctx, float log_x, float log_y)
 {
     if (!ctx || !ctx->ws || !ctx->win || !ctx->font) return;
@@ -904,11 +942,7 @@ static void update_hover_state(TermInputCtx *ctx, float log_x, float log_y)
             ctx->hover_tab_plus = new_hover_plus;
             if (ctx->needs_redraw) *ctx->needs_redraw = true;
         }
-        if (ctx->hover_pane_id != 0 || ctx->hover_hyperlink_id != 0) {
-            ctx->hover_pane_id = 0;
-            ctx->hover_hyperlink_id = 0;
-            if (ctx->needs_redraw) *ctx->needs_redraw = true;
-        }
+        clear_hover_link(ctx);
         window_set_cursor_kind(ctx->win,
                                (new_hover_plus || new_hover_close >= 0)
                                    ? TERM_CURSOR_KIND_POINTER
@@ -926,20 +960,22 @@ static void update_hover_state(TermInputCtx *ctx, float log_x, float log_y)
     TermLayoutNode *div_node = NULL;
     bool is_vert = false;
     if (layout_hit_divider(workspace_active_tab(ctx->ws), ix, iy, &div_node, &is_vert)) {
-        if (ctx->hover_pane_id != 0 || ctx->hover_hyperlink_id != 0) {
-            ctx->hover_pane_id = 0;
-            ctx->hover_hyperlink_id = 0;
-            if (ctx->needs_redraw) *ctx->needs_redraw = true;
-        }
+        clear_hover_link(ctx);
         window_set_cursor_kind(ctx->win,
                                is_vert ? TERM_CURSOR_KIND_EW_RESIZE : TERM_CURSOR_KIND_NS_RESIZE);
         return;
     }
 
-    /* OSC 8 hyperlink hover */
+    /* OSC 8 hyperlink & plain-text URL hover */
     TermPane *pane = workspace_pane_at_pixel(ctx->ws, ix, iy);
     uint64_t new_pane_id = 0;
     uint16_t new_hl = 0;
+    int new_url_abs_row = -1;
+    int new_url_start = -1;
+    int new_url_end = -1;
+    char new_url_uri[TERM_MAX_URI_BYTES + 1];
+    new_url_uri[0] = '\0';
+
     if (pane && pane->term) {
         int row = 0, vis_col = 0;
         pane_mouse_cell(ctx, pane, log_x, log_y, &row, &vis_col);
@@ -951,17 +987,34 @@ static void update_hover_state(TermInputCtx *ctx, float log_x, float log_y)
             if (hl != 0 && terminal_hyperlink_uri(pane->term, hl) != NULL) {
                 new_pane_id = pane->id;
                 new_hl = hl;
+            } else if (ctx->cfg && ctx->cfg->detect_urls) {
+                int us = 0, ue = 0;
+                if (url_find_at_col(line->cells, scr->columns, log_col,
+                                    &us, &ue, new_url_uri, sizeof(new_url_uri))) {
+                    int sb_count = terminal_scrollback_count(pane->term);
+                    new_pane_id = pane->id;
+                    new_url_abs_row = (sb_count - pane->scrollback_offset) + row;
+                    new_url_start = us;
+                    new_url_end = ue;
+                }
             }
         }
     }
 
-    if (new_pane_id != ctx->hover_pane_id || new_hl != ctx->hover_hyperlink_id) {
+    if (new_pane_id != ctx->hover_pane_id || new_hl != ctx->hover_hyperlink_id ||
+        new_url_abs_row != ctx->hover_url_abs_row ||
+        new_url_start != ctx->hover_url_start_col ||
+        new_url_end != ctx->hover_url_end_col) {
         ctx->hover_pane_id = new_pane_id;
         ctx->hover_hyperlink_id = new_hl;
+        ctx->hover_url_abs_row = new_url_abs_row;
+        ctx->hover_url_start_col = new_url_start;
+        ctx->hover_url_end_col = new_url_end;
+        snprintf(ctx->hover_url_uri, sizeof(ctx->hover_url_uri), "%s", new_url_uri);
         if (ctx->needs_redraw) *ctx->needs_redraw = true;
     }
-    window_set_cursor_kind(ctx->win,
-                           new_hl != 0 ? TERM_CURSOR_KIND_POINTER : TERM_CURSOR_KIND_DEFAULT);
+    bool is_link = (new_hl != 0 || new_url_abs_row >= 0);
+    window_set_cursor_kind(ctx->win, is_link ? TERM_CURSOR_KIND_POINTER : TERM_CURSOR_KIND_DEFAULT);
 }
 
 bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEvent *ev)
@@ -1078,8 +1131,10 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
     SDL_Keymod mod = SDL_GetModState();
     bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+    bool ralt = (mod & SDL_KMOD_RALT) != 0;
+    bool lalt = (mod & SDL_KMOD_LALT) != 0 && !ralt;
 
-    /* Ctrl+Click opens OSC 8 hyperlink safely via xdg-open */
+    /* Ctrl+Click opens OSC 8 hyperlink or plain-text URL safely via xdg-open */
     if (ctrl && ev->button == SDL_BUTTON_LEFT) {
         const TerminalLine *line = terminal_get_line(pane->term, pane->scrollback_offset, row);
         const TerminalScreen *scr = terminal_screen(pane->term);
@@ -1089,6 +1144,13 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
                 const char *uri = terminal_hyperlink_uri(pane->term, hl);
                 if (uri) {
                     open_uri_safe(uri);
+                    return focus_changed;
+                }
+            } else if (ctx->cfg && ctx->cfg->detect_urls) {
+                char url_buf[TERM_MAX_URI_BYTES + 1];
+                if (url_find_at_col(line->cells, scr->columns, log_col,
+                                    NULL, NULL, url_buf, sizeof(url_buf))) {
+                    open_uri_safe(url_buf);
                     return focus_changed;
                 }
             }
@@ -1120,9 +1182,57 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
 
     int sb_count = terminal_scrollback_count(pane->term);
     int abs_row = (sb_count - pane->scrollback_offset) + row;
+    const TerminalScreen *scr = terminal_screen(pane->term);
+
+    /* Double-click: smart word selection */
+    if (ev->clicks == 2 && scr) {
+        const TerminalLine *line = terminal_get_line(pane->term, pane->scrollback_offset, row);
+        int ws = log_col, we = log_col;
+        if (line && line->cells) {
+            (void)url_word_bounds_at_col(line->cells, scr->columns, log_col, &ws, &we);
+        }
+        pane->sel.active = false;
+        pane->sel.rectangular = false;
+        pane->sel.has_selection = true;
+        pane->sel.anchor_abs_row = abs_row;
+        pane->sel.anchor_col = ws;
+        pane->sel.end_abs_row = abs_row;
+        pane->sel.end_col = we;
+        pane->dirty = true;
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        return focus_changed;
+    }
+
+    /* Triple-click: select entire logical line across soft wraps */
+    if (ev->clicks >= 3 && scr) {
+        int total_rows = sb_count + scr->rows;
+        int start_abs = abs_row;
+        int end_abs = abs_row;
+        while (start_abs > 0) {
+            const TerminalLine *prev = pane_line_at_abs(pane->term, sb_count, start_abs - 1);
+            if (prev && prev->wrapped) start_abs--;
+            else break;
+        }
+        while (end_abs + 1 < total_rows) {
+            const TerminalLine *cur = pane_line_at_abs(pane->term, sb_count, end_abs);
+            if (cur && cur->wrapped) end_abs++;
+            else break;
+        }
+        pane->sel.active = false;
+        pane->sel.rectangular = false;
+        pane->sel.has_selection = true;
+        pane->sel.anchor_abs_row = start_abs;
+        pane->sel.anchor_col = 0;
+        pane->sel.end_abs_row = end_abs;
+        pane->sel.end_col = scr->columns > 0 ? scr->columns - 1 : 0;
+        pane->dirty = true;
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        return focus_changed;
+    }
 
     pane->sel.active = true;
     pane->sel.has_selection = false;
+    pane->sel.rectangular = lalt;
     pane->sel.anchor_abs_row = abs_row;
     pane->sel.anchor_col = log_col;
     pane->sel.end_abs_row = abs_row;
@@ -1286,13 +1396,15 @@ void input_handle_mouse_button_up(TermInputCtx *ctx, const SDL_MouseButtonEvent 
 
     TermPane *pane = ctx->pane;
     if (!pane || ev->button != SDL_BUTTON_LEFT) return;
-    pane->sel.active = false;
-    if (pane->sel.anchor_abs_row == pane->sel.end_abs_row &&
-        pane->sel.anchor_col == pane->sel.end_col) {
-        pane->sel.has_selection = false;
+    if (pane->sel.active) {
+        pane->sel.active = false;
+        if (pane->sel.anchor_abs_row == pane->sel.end_abs_row &&
+            pane->sel.anchor_col == pane->sel.end_col) {
+            pane->sel.has_selection = false;
+        }
+        pane->dirty = true;
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
     }
-    pane->dirty = true;
-    if (ctx->needs_redraw) *ctx->needs_redraw = true;
 }
 
 void input_handle_mouse_wheel(TermInputCtx *ctx, const SDL_MouseWheelEvent *ev)

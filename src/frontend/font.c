@@ -51,6 +51,8 @@ static const FontCandidate kArabicCandidates[] = {
       NULL, NULL },
 };
 
+static const char kEmojiFontPath[] = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
+
 static const FontCandidate kFallbackCandidates[] = {
     { "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
       "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
@@ -274,12 +276,95 @@ static void run_evict_tail(TermFont *font)
     font->run_cache_count--;
 }
 
+static uint64_t hash_emoji(const char *utf8, size_t len, int px_pt)
+{
+    uint64_t h = 14695981039346656037ULL;
+    h = (h ^ (uint32_t)px_pt) * 1099511628211ULL;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ (uint8_t)utf8[i]) * 1099511628211ULL;
+    }
+    return h;
+}
+
+static void emoji_lru_remove(TermFont *font, TermEmojiEntry *e)
+{
+    if (e->lru_prev) {
+        e->lru_prev->lru_next = e->lru_next;
+    } else if (font->emoji_lru_head == e) {
+        font->emoji_lru_head = e->lru_next;
+    }
+    if (e->lru_next) {
+        e->lru_next->lru_prev = e->lru_prev;
+    } else if (font->emoji_lru_tail == e) {
+        font->emoji_lru_tail = e->lru_prev;
+    }
+    e->lru_prev = NULL;
+    e->lru_next = NULL;
+}
+
+static void emoji_lru_push_front(TermFont *font, TermEmojiEntry *e)
+{
+    e->lru_prev = NULL;
+    e->lru_next = font->emoji_lru_head;
+    if (font->emoji_lru_head) {
+        font->emoji_lru_head->lru_prev = e;
+    } else {
+        font->emoji_lru_tail = e;
+    }
+    font->emoji_lru_head = e;
+}
+
+static void emoji_evict_tail(TermFont *font)
+{
+    TermEmojiEntry *victim = font->emoji_lru_tail;
+    if (!victim) {
+        return;
+    }
+    emoji_lru_remove(font, victim);
+
+    uint32_t idx = (uint32_t)(victim->hash & (TERM_EMOJI_CACHE_BUCKETS - 1u));
+    TermEmojiEntry **pp = &font->emoji_buckets[idx];
+    while (*pp) {
+        if (*pp == victim) {
+            *pp = victim->hash_next;
+            break;
+        }
+        pp = &(*pp)->hash_next;
+    }
+
+    if (victim->texture) {
+        SDL_DestroyTexture(victim->texture);
+    }
+    free(victim);
+    font->emoji_cache_count--;
+}
+
+static void clear_emoji_cache(TermFont *font)
+{
+    for (size_t i = 0; i < TERM_EMOJI_CACHE_BUCKETS; i++) {
+        TermEmojiEntry *e = font->emoji_buckets[i];
+        while (e) {
+            TermEmojiEntry *next = e->hash_next;
+            if (e->texture) {
+                SDL_DestroyTexture(e->texture);
+            }
+            free(e);
+            e = next;
+        }
+        font->emoji_buckets[i] = NULL;
+    }
+    font->emoji_lru_head = NULL;
+    font->emoji_lru_tail = NULL;
+    font->emoji_cache_count = 0;
+}
+
 void font_clear_cache(TermFont *font)
 {
     if (!font) {
         return;
     }
     clear_glyph_table(font);
+    clear_emoji_cache(font);
     for (size_t i = 0; i < TERM_RUN_CACHE_BUCKETS; i++) {
         TermRunEntry *e = font->run_buckets[i];
         while (e) {
@@ -323,10 +408,27 @@ static void close_fonts(TermFont *font)
 
     if (font->arabic_bold) { TTF_CloseFont(font->arabic_bold); font->arabic_bold = NULL; }
     if (font->arabic_reg)  { TTF_CloseFont(font->arabic_reg);  font->arabic_reg = NULL; }
+    if (font->emoji_face)  { TTF_CloseFont(font->emoji_face);  font->emoji_face = NULL; }
     if (font->bold_italic) { TTF_CloseFont(font->bold_italic); font->bold_italic = NULL; }
     if (font->italic)      { TTF_CloseFont(font->italic);      font->italic = NULL; }
     if (font->bold)        { TTF_CloseFont(font->bold);        font->bold = NULL; }
     if (font->regular)     { TTF_CloseFont(font->regular);     font->regular = NULL; }
+}
+
+static void open_emoji_face(TermFont *font, int px_pt)
+{
+    if (font->emoji_face) {
+        TTF_CloseFont(font->emoji_face);
+        font->emoji_face = NULL;
+    }
+    if (!font->color_emoji || !file_readable(kEmojiFontPath)) {
+        return;
+    }
+    font->emoji_face = TTF_OpenFont(kEmojiFontPath, (float)px_pt);
+    if (!font->emoji_face) {
+        /* Fallback to NotoColorEmoji native CBDT bitmap strike size (109px) */
+        font->emoji_face = TTF_OpenFont(kEmojiFontPath, 109.0f);
+    }
 }
 
 static void attach_fallbacks(TTF_Font *face,
@@ -529,6 +631,7 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
 
     font->display_scale = display_scale;
     font->pixel_pt_size = px_pt;
+    open_emoji_face(font, px_pt);
     compute_metrics(font);
     return true;
 }
@@ -580,6 +683,7 @@ bool font_init(TermFont *font,
 {
     memset(font, 0, sizeof(*font));
     font->renderer = renderer;
+    font->color_emoji = true;
     font->base_pt_size = base_pt > 0.0f ? base_pt : TERM_DEFAULT_FONT_PT;
 
     resolve_font_paths(font, font_path_override);
@@ -625,6 +729,17 @@ bool font_set_base_size(TermFont *font, float base_pt)
     font->base_pt_size = base_pt;
     font_clear_cache(font);
     return open_fonts_at_scale(font, font->display_scale);
+}
+
+bool font_set_color_emoji(TermFont *font, bool enabled)
+{
+    if (!font || font->color_emoji == enabled) {
+        return false;
+    }
+    font->color_emoji = enabled;
+    clear_emoji_cache(font);
+    open_emoji_face(font, font->pixel_pt_size > 0 ? font->pixel_pt_size : (int)TERM_DEFAULT_FONT_PT);
+    return true;
 }
 
 bool font_reload(TermFont *font, const char *font_path_override, float base_pt, float display_scale)
@@ -874,6 +989,7 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
         SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
         if (tex) {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
             e->texture = tex;
             e->tex_w = surf->w;
             e->tex_h = surf->h;
@@ -892,5 +1008,73 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
     font->run_buckets[idx] = e;
     run_lru_push_front(font, e);
     font->run_cache_count++;
+    return e;
+}
+
+const TermEmojiEntry *font_get_emoji(TermFont *font,
+                                     const char *utf8,
+                                     size_t len)
+{
+    if (!font || !font->emoji_face || !font->renderer || !utf8 || len == 0 ||
+        len >= sizeof(((TermEmojiEntry *)0)->utf8)) {
+        return NULL;
+    }
+
+    int px_pt = font->pixel_pt_size;
+    uint64_t h = hash_emoji(utf8, len, px_pt);
+    uint32_t idx = (uint32_t)(h & (TERM_EMOJI_CACHE_BUCKETS - 1u));
+
+    TermEmojiEntry *e = font->emoji_buckets[idx];
+    while (e) {
+        if (e->hash == h && e->pixel_pt_size == px_pt && e->len == len &&
+            memcmp(e->utf8, utf8, len) == 0) {
+            if (font->emoji_lru_head != e) {
+                emoji_lru_remove(font, e);
+                emoji_lru_push_front(font, e);
+            }
+            return e;
+        }
+        e = e->hash_next;
+    }
+
+    if (font->emoji_cache_count >= TERM_EMOJI_CACHE_CAP) {
+        emoji_evict_tail(font);
+    }
+
+    e = calloc(1, sizeof(*e));
+    if (!e) {
+        return NULL;
+    }
+    memcpy(e->utf8, utf8, len);
+    e->utf8[len] = '\0';
+    e->len = len;
+    e->hash = h;
+    e->pixel_pt_size = px_pt;
+
+    SDL_Color white = { 255, 255, 255, 255 };
+    SDL_Surface *surf = TTF_RenderText_Blended(font->emoji_face, e->utf8, len, white);
+    if (surf && surf->w > 0 && surf->h > 0) {
+        SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
+        if (tex) {
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+            e->texture = tex;
+            e->tex_w = surf->w;
+            e->tex_h = surf->h;
+            e->empty = false;
+        } else {
+            e->empty = true;
+        }
+    } else {
+        e->empty = true;
+    }
+    if (surf) {
+        SDL_DestroySurface(surf);
+    }
+
+    e->hash_next = font->emoji_buckets[idx];
+    font->emoji_buckets[idx] = e;
+    emoji_lru_push_front(font, e);
+    font->emoji_cache_count++;
     return e;
 }

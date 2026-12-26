@@ -410,6 +410,33 @@ static void test_prompt_mark_and_styles_reflow(void)
     terminal_destroy(t);
 }
 
+static void test_grapheme_and_declrm_reflow(void)
+{
+    Terminal *t = make_term(12, 6, 50);
+    const char *family = "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d"
+                         "\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6";
+    const char *flag_ir = "\xf0\x9f\x87\xae\xf0\x9f\x87\xb7";
+
+    feed_str(t, "\x1b[?69h\x1b[2;8s");
+    feed_str(t, family);
+    feed_str(t, flag_ir);
+    feed_str(t, "ok");
+    /* Resize resets DECSLRM margins and preserves grapheme clusters */
+    CHECK(terminal_resize(t, 5, 6));
+    assert_invariants(t, 50);
+    CHECK(terminal_resize(t, 12, 6));
+    assert_invariants(t, 50);
+
+    char *txt = terminal_extract_text(t, 0, 0, 0, 11);
+    CHECK(txt != NULL);
+    char exp[128];
+    snprintf(exp, sizeof(exp), "%s%sok", family, flag_ir);
+    CHECK(strcmp(txt, exp) == 0);
+    free(txt);
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -422,6 +449,7 @@ int main(void)
     test_alt_screen_no_reflow();
     test_stress_random_resizes();
     test_prompt_mark_and_styles_reflow();
+    test_grapheme_and_declrm_reflow();
 
     printf("test_reflow: all tests passed\n");
     return 0;

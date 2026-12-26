@@ -822,6 +822,75 @@ static void test_v05_sequences(void)
     log_free(&log);
 }
 
+static void test_v06_sequences(void)
+{
+    EventLog log;
+
+    /* DCS + q (XTGETTCAP), CSI ? 2027 h/l/$p, CSI ? 69 h/l/$p,
+     * CSI 2;10 s (DECSLRM), OSC 9, OSC 9;4, OSC 777 */
+    const uint8_t seq[] =
+        "\x1bP+q544e;524742\x1b\\"
+        "\x1b[?2027h"
+        "\x1b[?2027$p"
+        "\x1b[?69h"
+        "\x1b[2;10s"
+        "\x1b]9;4;1;42\x07"
+        "\x1b]9;hello\x07"
+        "\x1b]777;notify;Title;Body\x1b\\";
+    run_split_checks(seq, sizeof(seq) - 1u, &log);
+
+    /* Find DCS hook + puts + unhook */
+    CHECK(log.items[0].kind == EV_DCS_HOOK &&
+          log.items[0].csi.private_marker == 0 &&
+          log.items[0].csi.param_count == 0u &&
+          log.items[0].csi.intermediate_count == 1u &&
+          log.items[0].csi.intermediates[0] == '+' &&
+          log.items[0].csi.final_byte == 'q');
+    size_t puts = 0u;
+    size_t idx = 1u;
+    while (idx < log.count && log.items[idx].kind == EV_DCS_PUT) {
+        puts++;
+        idx++;
+    }
+    CHECK(puts == 11u); /* "544e;524742" */
+    CHECK(idx < log.count && log.items[idx].kind == EV_DCS_UNHOOK);
+    idx++;
+
+    CHECK(log.items[idx].kind == EV_CSI &&
+          log.items[idx].csi.private_marker == '?' &&
+          log.items[idx].csi.params[0].value == 2027u &&
+          log.items[idx].csi.final_byte == 'h');
+    idx++;
+    CHECK(log.items[idx].kind == EV_CSI &&
+          log.items[idx].csi.private_marker == '?' &&
+          log.items[idx].csi.intermediate_count == 1u &&
+          log.items[idx].csi.intermediates[0] == '$' &&
+          log.items[idx].csi.final_byte == 'p' &&
+          log.items[idx].csi.params[0].value == 2027u);
+    idx++;
+    CHECK(log.items[idx].kind == EV_CSI &&
+          log.items[idx].csi.private_marker == '?' &&
+          log.items[idx].csi.params[0].value == 69u &&
+          log.items[idx].csi.final_byte == 'h');
+    idx++;
+    CHECK(log.items[idx].kind == EV_CSI &&
+          log.items[idx].csi.param_count == 2u &&
+          log.items[idx].csi.params[0].value == 2u &&
+          log.items[idx].csi.params[1].value == 10u &&
+          log.items[idx].csi.final_byte == 's');
+    idx++;
+    CHECK(log.items[idx].kind == EV_OSC && log.items[idx].osc_len == 8u &&
+          memcmp(log.items[idx].osc_data, "9;4;1;42", 8u) == 0);
+    idx++;
+    CHECK(log.items[idx].kind == EV_OSC && log.items[idx].osc_len == 7u &&
+          memcmp(log.items[idx].osc_data, "9;hello", 7u) == 0);
+    idx++;
+    CHECK(log.items[idx].kind == EV_OSC && log.items[idx].osc_len == 21u &&
+          memcmp(log.items[idx].osc_data, "777;notify;Title;Body", 21u) == 0);
+    CHECK(idx + 1u == log.count);
+    log_free(&log);
+}
+
 int main(void)
 {
     test_ascii_hot_path_and_utf8_ground();
@@ -834,6 +903,7 @@ int main(void)
     test_v02_sequences();
     test_v04_apc_and_large_osc52();
     test_v05_sequences();
+    test_v06_sequences();
     printf("test_parser: all tests passed\n");
     return 0;
 }
