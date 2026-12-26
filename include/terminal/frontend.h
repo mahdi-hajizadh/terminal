@@ -18,22 +18,24 @@ extern "C" {
 #endif
 
 /* Cache, atlas, and timing constants */
-#define TERM_DEFAULT_FONT_PT     15.0f
-#define TERM_ATLAS_SIZE          2048
-#define TERM_ATLAS_PAD           1
-#define TERM_GLYPH_CACHE_CAP     4096u
-#define TERM_GLYPH_CACHE_BUCKETS 8192u
-#define TERM_RUN_CACHE_CAP       256u
-#define TERM_RUN_CACHE_BUCKETS   512u
-#define TERM_GFX_CACHE_CAP       256u
-#define TERM_FRAME_INTERVAL_MS   16u
-#define TERM_CURSOR_BLINK_MS     530u
-#define TERM_SYNC_TIMEOUT_MS     200u
-#define TERM_MAX_TABS            16
-#define TERM_MAX_TOTAL_PANES     64
-#define TERM_TAB_BAR_LOGICAL_H   28
+#define TERM_DEFAULT_FONT_PT      15.0f
+#define TERM_ATLAS_SIZE           2048
+#define TERM_ATLAS_PAD            1
+#define TERM_GLYPH_CACHE_CAP      4096u
+#define TERM_GLYPH_CACHE_BUCKETS  8192u
+#define TERM_RUN_CACHE_CAP        256u
+#define TERM_RUN_CACHE_BUCKETS    512u
+#define TERM_GFX_CACHE_CAP        256u
+#define TERM_FRAME_INTERVAL_MS    16u
+#define TERM_CURSOR_BLINK_MS      530u
+#define TERM_SYNC_TIMEOUT_MS      200u
+#define TERM_BELL_FLASH_MS        120u
+#define TERM_MAX_TABS             16
+#define TERM_MAX_TOTAL_PANES      64
+#define TERM_TAB_BAR_LOGICAL_H    28
 #define TERM_SEARCH_BAR_LOGICAL_H 30
-#define TERM_SEARCH_MAX_QUERY    255
+#define TERM_SEARCH_MAX_QUERY     255
+#define TERM_CTX_MENU_COUNT       10
 
 /* Glyph style bits for font caches */
 #define TERM_FONT_STYLE_BOLD   (1u << 0)
@@ -134,6 +136,7 @@ typedef struct {
     int atlas_cursor_x;
     int atlas_cursor_y;
     int atlas_shelf_h;
+    size_t atlas_used_px;
     uint64_t atlas_gen;
     TermGlyphEntry *buckets[TERM_GLYPH_CACHE_BUCKETS];
     size_t cache_count;
@@ -173,12 +176,21 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
  * Window & geometry (src/frontend/window.c)
  * -------------------------------------------------------------------------- */
 
+typedef enum {
+    TERM_CURSOR_KIND_DEFAULT = 0,
+    TERM_CURSOR_KIND_POINTER,
+    TERM_CURSOR_KIND_EW_RESIZE,
+    TERM_CURSOR_KIND_NS_RESIZE
+} TermCursorKind;
+
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Cursor *cursor_default;
     SDL_Cursor *cursor_pointer;
-    bool using_pointer_cursor;
+    SDL_Cursor *cursor_ew_resize;
+    SDL_Cursor *cursor_ns_resize;
+    TermCursorKind cursor_kind;
     int px_w;
     int px_h;
     int log_w;
@@ -190,6 +202,7 @@ typedef struct {
 
 bool window_create(TermWindow *win, const char *title, int init_w, int init_h);
 void window_update_metrics(TermWindow *win);
+void window_set_cursor_kind(TermWindow *win, TermCursorKind kind);
 void window_set_pointer_cursor(TermWindow *win, bool pointer);
 void window_compute_grid_in_rect(SDL_Rect px_rect,
                                  const TermFont *font,
@@ -259,6 +272,7 @@ typedef struct TermPane {
     TermSelection sel;
     TermPasteQueue paste;
     int scrollback_offset;
+    int scrollback_cap;
     char title[TERM_MAX_TITLE_BYTES + 1];
     bool dirty;
     bool eof_reached;
@@ -266,6 +280,11 @@ typedef struct TermPane {
     /* Synchronized output (?2026) frame-hold state */
     bool sync_holding;
     Uint64 sync_start_ms;
+
+    /* Visual bell state */
+    uint64_t last_bell_count;
+    bool bell_flashing;
+    Uint64 bell_flash_until_ms;
 
     /* Last observed Kitty graphics generation for redraw detection */
     uint64_t last_gfx_gen;
@@ -290,6 +309,9 @@ typedef struct TermLayoutNode {
     TermPane *pane;
     TermSplitDir split;
     float ratio;
+    SDL_Rect rect;     /* full bounding rect in window pixels */
+    int gap_px;        /* divider gap in pixels */
+    int grab_half_px;  /* half grab zone around divider center */
     struct TermLayoutNode *a; /* left or top */
     struct TermLayoutNode *b; /* right or bottom */
     struct TermLayoutNode *parent;
@@ -308,6 +330,14 @@ typedef struct {
     uint64_t next_pane_id;
 } TermWorkspace;
 
+typedef struct {
+    SDL_Rect plus_rect;
+    SDL_Rect tab_rects[TERM_MAX_TABS];
+    SDL_Rect close_rects[TERM_MAX_TABS];
+    int tab_count;
+    int tab_bar_h;
+} TermTabBarLayout;
+
 typedef void (*TermPaneDestroyFn)(TermPane *pane, void *user);
 typedef void (*TermPaneVisitFn)(TermPane *pane, void *user);
 
@@ -323,6 +353,12 @@ bool workspace_close_pane(TermWorkspace *ws,
                           TermPane *pane,
                           TermPaneDestroyFn destroy_cb,
                           void *user);
+bool workspace_close_tab(TermWorkspace *ws,
+                         int index,
+                         TermPaneDestroyFn destroy_cb,
+                         void *user);
+bool workspace_tab_has_running(const TermWorkspace *ws, int index);
+bool workspace_move_tab(TermWorkspace *ws, int from_idx, int to_idx);
 
 void workspace_select_tab(TermWorkspace *ws, int index);
 void workspace_cycle_tab(TermWorkspace *ws, int delta);
@@ -330,8 +366,26 @@ bool workspace_focus_direction(TermWorkspace *ws, int dx, int dy);
 void workspace_focus_pane(TermWorkspace *ws, TermPane *pane);
 
 TermPane *workspace_pane_at_pixel(TermWorkspace *ws, int px_x, int px_y);
-int workspace_tab_bar_height(const TermWorkspace *ws, float display_scale);
-int workspace_tab_at_pixel(const TermWorkspace *ws, int px_w, int tab_bar_h, int px_x, int px_y);
+TermPane *workspace_find_pane_by_id(TermWorkspace *ws, uint64_t pane_id);
+bool layout_hit_divider(TermTab *tab,
+                        int px,
+                        int py,
+                        TermLayoutNode **out_node,
+                        bool *out_is_vertical);
+int workspace_tab_bar_height(const TermWorkspace *ws,
+                             const TerminalAppConfig *cfg,
+                             float display_scale);
+void workspace_tab_bar_layout(const TermWorkspace *ws,
+                              int px_w,
+                              int tab_bar_h,
+                              float display_scale,
+                              TermTabBarLayout *out);
+int workspace_tab_at_pixel(const TermWorkspace *ws,
+                           int px_w,
+                           int tab_bar_h,
+                           float display_scale,
+                           int px_x,
+                           int px_y);
 const char *workspace_tab_title(const TermWorkspace *ws, int index, char *fallback, size_t cap);
 
 void workspace_compute_layout(TermWorkspace *ws,
@@ -346,7 +400,7 @@ void workspace_foreach_pane(TermWorkspace *ws, TermPaneVisitFn fn, void *user);
 void workspace_destroy(TermWorkspace *ws, TermPaneDestroyFn destroy_cb, void *user);
 
 /* --------------------------------------------------------------------------
- * Search overlay state (shared between main.c, input.c, and renderer.c)
+ * Search overlay & context menu state (shared between main.c, input.c, renderer.c)
  * -------------------------------------------------------------------------- */
 
 typedef struct {
@@ -358,6 +412,22 @@ typedef struct {
     size_t match_cap;
     int current_idx;
 } TermSearchState;
+
+typedef struct {
+    bool open;
+    int x_px;
+    int y_px;
+    int width_px;
+    int item_h_px;
+    int pad_y_px;
+    int sep_h_px;
+    int height_px;
+    int hover_idx; /* -1 if none */
+    uint64_t target_pane_id;
+} TermContextMenu;
+
+SDL_Rect context_menu_item_rect(const TermContextMenu *menu, int index);
+int context_menu_hit_test(const TermContextMenu *menu, int px_x, int px_y);
 
 /* --------------------------------------------------------------------------
  * Kitty Graphics GPU texture cache + Renderer (src/frontend/renderer.c)
@@ -410,6 +480,17 @@ typedef struct {
     size_t gfx_cache_cap;
 } TermRenderState;
 
+typedef struct {
+    uint64_t hover_pane_id;
+    uint16_t hover_hyperlink_id;
+    int hover_tab_close_idx;
+    bool hover_tab_plus;
+    bool tab_drag_active;
+    int dragging_tab_idx;
+    bool inspector_open;
+    const TermContextMenu *ctx_menu;
+} TermRenderOverlays;
+
 void renderer_init(TermRenderState *rs);
 void renderer_destroy(TermRenderState *rs);
 void renderer_invalidate(TermRenderState *rs);
@@ -437,8 +518,7 @@ void renderer_draw_workspace(TermRenderState *rs,
                              TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
                              const TermSearchState *search,
-                             uint64_t hover_pane_id,
-                             uint16_t hover_hyperlink_id,
+                             const TermRenderOverlays *overlays,
                              Uint64 now_ms);
 
 /* --------------------------------------------------------------------------
@@ -451,6 +531,7 @@ typedef enum {
     TERM_ACTION_SPLIT_VERT,
     TERM_ACTION_SPLIT_HORIZ,
     TERM_ACTION_CLOSE_PANE,
+    TERM_ACTION_CLOSE_TAB,
     TERM_ACTION_NEXT_TAB,
     TERM_ACTION_PREV_TAB,
     TERM_ACTION_TAB_INDEX,
@@ -458,13 +539,19 @@ typedef enum {
     TERM_ACTION_FOCUS_RIGHT,
     TERM_ACTION_FOCUS_UP,
     TERM_ACTION_FOCUS_DOWN,
+    TERM_ACTION_COPY,
+    TERM_ACTION_PASTE,
     TERM_ACTION_ZOOM_IN,
     TERM_ACTION_ZOOM_OUT,
     TERM_ACTION_ZOOM_RESET,
     TERM_ACTION_RELOAD_CONFIG,
     TERM_ACTION_SEARCH_TOGGLE,
     TERM_ACTION_PROMPT_PREV,
-    TERM_ACTION_PROMPT_NEXT
+    TERM_ACTION_PROMPT_NEXT,
+    TERM_ACTION_TOGGLE_INSPECTOR,
+    TERM_ACTION_CYCLE_THEME,
+    TERM_ACTION_CLEAR_SCROLLBACK,
+    TERM_ACTION_RESET_TERMINAL
 } TermActionKind;
 
 typedef struct {
@@ -479,11 +566,31 @@ typedef struct {
     TermFont *font;
     const TerminalAppConfig *cfg;
     bool *needs_redraw;
+
     /* Drag tracking for mouse reporting */
     TermPane *mouse_drag_pane;
     int last_mouse_btn;
     int last_mouse_row;
     int last_mouse_col;
+
+    /* Split divider drag-resize tracking */
+    TermLayoutNode *drag_divider;
+    bool drag_divider_vertical;
+    bool layout_dirty;
+
+    /* Tab bar hover & drag-to-reorder tracking */
+    int hover_tab_close_idx;
+    bool hover_tab_plus;
+    int dragging_tab_idx;
+    bool tab_drag_active;
+    float drag_tab_start_x;
+
+    /* Right-click context menu overlay */
+    TermContextMenu ctx_menu;
+
+    /* Pending action emitted by mouse handlers (tab +, x, middle-click, menu) */
+    TermAction pending_action;
+
     /* OSC 8 hyperlink hover tracking */
     uint64_t hover_pane_id;
     uint16_t hover_hyperlink_id;
@@ -492,6 +599,10 @@ typedef struct {
 
 void input_ctx_init(TermInputCtx *ctx);
 void input_ctx_destroy(TermInputCtx *ctx);
+void input_reset_layout_refs(TermInputCtx *ctx);
+void input_dismiss_context_menu(TermInputCtx *ctx);
+TermAction input_take_pending_action(TermInputCtx *ctx);
+bool input_take_layout_dirty(TermInputCtx *ctx);
 
 TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev);
 void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev);

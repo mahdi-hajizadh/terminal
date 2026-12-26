@@ -90,7 +90,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         (void)terminal_command_running(t);
         (void)terminal_last_exit_code(t);
         (void)terminal_hyperlink_uri(t, 1);
+        (void)terminal_cwd(t);
+        (void)terminal_bell_count(t);
+        (void)terminal_reverse_video(t);
         (void)terminal_graphics(t);
+    }
+    if (size >= 4) {
+        terminal_set_palette_color(t, (int)data[0],
+                                   ((uint32_t)data[1] << 16) |
+                                   ((uint32_t)data[2] << 8) |
+                                   (uint32_t)data[3]);
+        if (data[0] == 0xFEu)
+            terminal_clear_scrollback(t);
+        else if (data[0] == 0xFDu)
+            terminal_reset(t);
     }
     terminal_clear_dirty(t);
     terminal_destroy(t);

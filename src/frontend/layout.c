@@ -38,6 +38,32 @@ static TermLayoutNode *find_leaf(TermLayoutNode *node, const TermPane *pane)
     return find_leaf(node->b, pane);
 }
 
+static TermPane *find_pane_id_subtree(TermLayoutNode *node, uint64_t pane_id)
+{
+    if (!node) {
+        return NULL;
+    }
+    if (node->is_leaf) {
+        return (node->pane && node->pane->id == pane_id) ? node->pane : NULL;
+    }
+    TermPane *found = find_pane_id_subtree(node->a, pane_id);
+    if (found) {
+        return found;
+    }
+    return find_pane_id_subtree(node->b, pane_id);
+}
+
+static bool subtree_has_running(const TermLayoutNode *node)
+{
+    if (!node) {
+        return false;
+    }
+    if (node->is_leaf) {
+        return node->pane && node->pane->term && terminal_command_running(node->pane->term);
+    }
+    return subtree_has_running(node->a) || subtree_has_running(node->b);
+}
+
 static void free_subtree(TermLayoutNode *node, TermPaneDestroyFn destroy_cb, void *user)
 {
     if (!node) {
@@ -104,6 +130,38 @@ static TermPane *pane_at_subtree(TermLayoutNode *node, int px_x, int px_y)
         return hit;
     }
     return pane_at_subtree(node->b, px_x, px_y);
+}
+
+static bool hit_divider_subtree(TermLayoutNode *node,
+                                int px,
+                                int py,
+                                TermLayoutNode **out_node,
+                                bool *out_is_vertical)
+{
+    if (!node || node->is_leaf || !node->a || !node->b) {
+        return false;
+    }
+    int grab = node->grab_half_px >= 6 ? node->grab_half_px : 6;
+    if (node->split == TERM_SPLIT_VERTICAL) {
+        int div_cx = node->a->rect.x + node->a->rect.w + node->gap_px / 2;
+        if (abs(px - div_cx) <= grab && py >= node->rect.y && py < node->rect.y + node->rect.h) {
+            if (out_node) *out_node = node;
+            if (out_is_vertical) *out_is_vertical = true;
+            return true;
+        }
+    } else if (node->split == TERM_SPLIT_HORIZONTAL) {
+        int div_cy = node->a->rect.y + node->a->rect.h + node->gap_px / 2;
+        if (abs(py - div_cy) <= grab && px >= node->rect.x && px < node->rect.x + node->rect.w) {
+            if (out_node) *out_node = node;
+            if (out_is_vertical) *out_is_vertical = false;
+            return true;
+        }
+    }
+
+    if (hit_divider_subtree(node->a, px, py, out_node, out_is_vertical)) {
+        return true;
+    }
+    return hit_divider_subtree(node->b, px, py, out_node, out_is_vertical);
 }
 
 void workspace_init(TermWorkspace *ws)
@@ -305,6 +363,64 @@ bool workspace_close_pane(TermWorkspace *ws,
     return ws->tab_count > 0;
 }
 
+bool workspace_close_tab(TermWorkspace *ws,
+                         int index,
+                         TermPaneDestroyFn destroy_cb,
+                         void *user)
+{
+    if (!ws || index < 0 || index >= ws->tab_count) {
+        return ws && ws->tab_count > 0;
+    }
+    TermTab *tab = &ws->tabs[index];
+    free_subtree(tab->root, destroy_cb, user);
+    tab->root = NULL;
+    tab->active_pane = NULL;
+    tab->pane_count = 0;
+    remove_tab_at(ws, index);
+    return ws->tab_count > 0;
+}
+
+bool workspace_tab_has_running(const TermWorkspace *ws, int index)
+{
+    if (!ws || index < 0 || index >= ws->tab_count) {
+        return false;
+    }
+    return subtree_has_running(ws->tabs[index].root);
+}
+
+bool workspace_move_tab(TermWorkspace *ws, int from_idx, int to_idx)
+{
+    if (!ws || ws->tab_count <= 1) {
+        return false;
+    }
+    if (from_idx < 0 || from_idx >= ws->tab_count ||
+        to_idx < 0 || to_idx >= ws->tab_count ||
+        from_idx == to_idx) {
+        return false;
+    }
+
+    TermTab moved = ws->tabs[from_idx];
+    if (from_idx < to_idx) {
+        for (int i = from_idx; i < to_idx; i++) {
+            ws->tabs[i] = ws->tabs[i + 1];
+        }
+    } else {
+        for (int i = from_idx; i > to_idx; i--) {
+            ws->tabs[i] = ws->tabs[i - 1];
+        }
+    }
+    ws->tabs[to_idx] = moved;
+
+    if (ws->active_tab == from_idx) {
+        ws->active_tab = to_idx;
+    } else if (from_idx < ws->active_tab && ws->active_tab <= to_idx) {
+        ws->active_tab--;
+    } else if (to_idx <= ws->active_tab && ws->active_tab < from_idx) {
+        ws->active_tab++;
+    }
+    return true;
+}
+
 void workspace_select_tab(TermWorkspace *ws, int index)
 {
     if (!ws || ws->tab_count <= 0) {
@@ -415,9 +531,44 @@ TermPane *workspace_pane_at_pixel(TermWorkspace *ws, int px_x, int px_y)
     return pane_at_subtree(tab->root, px_x, px_y);
 }
 
-int workspace_tab_bar_height(const TermWorkspace *ws, float display_scale)
+TermPane *workspace_find_pane_by_id(TermWorkspace *ws, uint64_t pane_id)
 {
-    if (!ws || ws->tab_count <= 1) {
+    if (!ws || pane_id == 0) {
+        return NULL;
+    }
+    for (int i = 0; i < ws->tab_count; i++) {
+        TermPane *p = find_pane_id_subtree(ws->tabs[i].root, pane_id);
+        if (p) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+bool layout_hit_divider(TermTab *tab,
+                        int px,
+                        int py,
+                        TermLayoutNode **out_node,
+                        bool *out_is_vertical)
+{
+    if (!tab || !tab->root || tab->pane_count <= 1) {
+        return false;
+    }
+    return hit_divider_subtree(tab->root, px, py, out_node, out_is_vertical);
+}
+
+int workspace_tab_bar_height(const TermWorkspace *ws,
+                             const TerminalAppConfig *cfg,
+                             float display_scale)
+{
+    if (!ws || ws->tab_count <= 0) {
+        return 0;
+    }
+    int style = cfg ? cfg->tab_bar_style : TERM_TAB_BAR_AUTO;
+    if (style == TERM_TAB_BAR_NEVER) {
+        return 0;
+    }
+    if (style == TERM_TAB_BAR_AUTO && ws->tab_count <= 1) {
         return 0;
     }
     if (display_scale <= 0.0f) {
@@ -427,22 +578,94 @@ int workspace_tab_bar_height(const TermWorkspace *ws, float display_scale)
     return h < 20 ? 20 : h;
 }
 
-int workspace_tab_at_pixel(const TermWorkspace *ws, int px_w, int tab_bar_h, int px_x, int px_y)
+void workspace_tab_bar_layout(const TermWorkspace *ws,
+                              int px_w,
+                              int tab_bar_h,
+                              float display_scale,
+                              TermTabBarLayout *out)
 {
-    if (!ws || ws->tab_count <= 1 || tab_bar_h <= 0 || px_w <= 0) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!ws || ws->tab_count <= 0 || tab_bar_h <= 0 || px_w <= 0) {
+        return;
+    }
+    if (display_scale <= 0.0f) {
+        display_scale = 1.0f;
+    }
+
+    out->tab_count = ws->tab_count;
+    out->tab_bar_h = tab_bar_h;
+
+    int plus_w = (int)lroundf(30.0f * display_scale);
+    if (plus_w < tab_bar_h) {
+        plus_w = tab_bar_h;
+    }
+    if (plus_w > px_w / 2) {
+        plus_w = px_w / 2;
+    }
+    int tabs_w = px_w - plus_w;
+    if (tabs_w < 1) {
+        tabs_w = 1;
+    }
+
+    out->plus_rect = (SDL_Rect){ tabs_w, 0, px_w - tabs_w, tab_bar_h };
+
+    int close_sz = (int)lroundf(16.0f * display_scale);
+    int max_close = tab_bar_h - (int)lroundf(8.0f * display_scale);
+    if (close_sz > max_close) {
+        close_sz = max_close;
+    }
+    if (close_sz < 10) {
+        close_sz = 10;
+    }
+    int close_pad = (int)lroundf(6.0f * display_scale);
+    if (close_pad < 3) {
+        close_pad = 3;
+    }
+    int min_tab_for_close = (int)lroundf(44.0f * display_scale);
+
+    for (int i = 0; i < ws->tab_count && i < TERM_MAX_TABS; i++) {
+        int tx0 = (int)(((long long)i * tabs_w) / ws->tab_count);
+        int tx1 = (int)(((long long)(i + 1) * tabs_w) / ws->tab_count);
+        int tw = tx1 - tx0;
+        out->tab_rects[i] = (SDL_Rect){ tx0, 0, tw, tab_bar_h };
+        if (tw >= min_tab_for_close) {
+            out->close_rects[i] = (SDL_Rect){
+                tx1 - close_pad - close_sz,
+                (tab_bar_h - close_sz) / 2,
+                close_sz,
+                close_sz
+            };
+        } else {
+            out->close_rects[i] = (SDL_Rect){ 0, 0, 0, 0 };
+        }
+    }
+}
+
+int workspace_tab_at_pixel(const TermWorkspace *ws,
+                           int px_w,
+                           int tab_bar_h,
+                           float display_scale,
+                           int px_x,
+                           int px_y)
+{
+    if (!ws || ws->tab_count <= 0 || tab_bar_h <= 0 || px_w <= 0) {
         return -1;
     }
     if (px_y < 0 || px_y >= tab_bar_h || px_x < 0 || px_x >= px_w) {
         return -1;
     }
-    int idx = (px_x * ws->tab_count) / px_w;
-    if (idx < 0) {
-        idx = 0;
+    TermTabBarLayout lay;
+    workspace_tab_bar_layout(ws, px_w, tab_bar_h, display_scale, &lay);
+    for (int i = 0; i < lay.tab_count; i++) {
+        SDL_Rect r = lay.tab_rects[i];
+        if (px_x >= r.x && px_x < r.x + r.w && px_y >= r.y && px_y < r.y + r.h) {
+            return i;
+        }
     }
-    if (idx >= ws->tab_count) {
-        idx = ws->tab_count - 1;
-    }
-    return idx;
+    return -1;
 }
 
 const char *workspace_tab_title(const TermWorkspace *ws, int index, char *fallback, size_t cap)
@@ -464,6 +687,7 @@ const char *workspace_tab_title(const TermWorkspace *ws, int index, char *fallba
 static void layout_subtree(TermLayoutNode *node,
                            SDL_Rect rect,
                            int gap_px,
+                           int grab_half_px,
                            const TermFont *font,
                            int pad_x_px,
                            int pad_y_px)
@@ -471,6 +695,10 @@ static void layout_subtree(TermLayoutNode *node,
     if (!node) {
         return;
     }
+    node->rect = rect;
+    node->gap_px = gap_px;
+    node->grab_half_px = grab_half_px;
+
     if (node->is_leaf) {
         if (node->pane) {
             node->pane->px_rect = rect;
@@ -481,11 +709,11 @@ static void layout_subtree(TermLayoutNode *node,
     }
 
     float ratio = node->ratio;
-    if (ratio < 0.1f) {
-        ratio = 0.1f;
+    if (ratio < 0.15f) {
+        ratio = 0.15f;
     }
-    if (ratio > 0.9f) {
-        ratio = 0.9f;
+    if (ratio > 0.85f) {
+        ratio = 0.85f;
     }
 
     SDL_Rect ra = rect;
@@ -522,8 +750,8 @@ static void layout_subtree(TermLayoutNode *node,
         rb.h = rect.h - ha - gap_px;
     }
 
-    layout_subtree(node->a, ra, gap_px, font, pad_x_px, pad_y_px);
-    layout_subtree(node->b, rb, gap_px, font, pad_x_px, pad_y_px);
+    layout_subtree(node->a, ra, gap_px, grab_half_px, font, pad_x_px, pad_y_px);
+    layout_subtree(node->b, rb, gap_px, grab_half_px, font, pad_x_px, pad_y_px);
 }
 
 void workspace_compute_layout(TermWorkspace *ws,
@@ -539,7 +767,7 @@ void workspace_compute_layout(TermWorkspace *ws,
     if (display_scale <= 0.0f) {
         display_scale = 1.0f;
     }
-    int tab_bar_h = workspace_tab_bar_height(ws, display_scale);
+    int tab_bar_h = workspace_tab_bar_height(ws, cfg, display_scale);
     int pad_x_px = (int)lroundf((float)(cfg ? cfg->padding_x : TERM_CFG_DEFAULT_PADDING_X) * display_scale);
     int pad_y_px = (int)lroundf((float)(cfg ? cfg->padding_y : TERM_CFG_DEFAULT_PADDING_Y) * display_scale);
     int bw = (int)roundf(display_scale);
@@ -547,6 +775,10 @@ void workspace_compute_layout(TermWorkspace *ws,
         bw = 1;
     }
     int gap_px = 2 * bw;
+    int grab_half_px = (int)lroundf(6.0f * display_scale);
+    if (grab_half_px < 6) {
+        grab_half_px = 6;
+    }
 
     int body_y = tab_bar_h;
     int body_h = win_px_h - tab_bar_h;
@@ -570,7 +802,7 @@ void workspace_compute_layout(TermWorkspace *ws,
         if (body.h < 1) {
             body.h = 1;
         }
-        layout_subtree(tab->root, body, gap_px, font, pad_x_px, pad_y_px);
+        layout_subtree(tab->root, body, gap_px, grab_half_px, font, pad_x_px, pad_y_px);
     }
 }
 
@@ -609,4 +841,45 @@ void workspace_destroy(TermWorkspace *ws, TermPaneDestroyFn destroy_cb, void *us
     }
     ws->tab_count = 0;
     ws->active_tab = 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Context menu shared geometry helpers
+ * -------------------------------------------------------------------------- */
+
+static bool menu_has_separator_before(int index)
+{
+    return index == 2 || index == 5 || index == 9;
+}
+
+SDL_Rect context_menu_item_rect(const TermContextMenu *menu, int index)
+{
+    SDL_Rect empty = { 0, 0, 0, 0 };
+    if (!menu || index < 0 || index >= TERM_CTX_MENU_COUNT) {
+        return empty;
+    }
+    int y = menu->y_px + menu->pad_y_px;
+    for (int i = 0; i <= index; i++) {
+        if (menu_has_separator_before(i)) {
+            y += menu->sep_h_px;
+        }
+        if (i < index) {
+            y += menu->item_h_px;
+        }
+    }
+    return (SDL_Rect){ menu->x_px, y, menu->width_px, menu->item_h_px };
+}
+
+int context_menu_hit_test(const TermContextMenu *menu, int px_x, int px_y)
+{
+    if (!menu || !menu->open) {
+        return -1;
+    }
+    for (int i = 0; i < TERM_CTX_MENU_COUNT; i++) {
+        SDL_Rect r = context_menu_item_rect(menu, i);
+        if (px_x >= r.x && px_x < r.x + r.w && px_y >= r.y && px_y < r.y + r.h) {
+            return i;
+        }
+    }
+    return -1;
 }

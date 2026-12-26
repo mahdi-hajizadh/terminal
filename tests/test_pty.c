@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -414,6 +415,253 @@ static void test_drop_if_full_rate_limit(void)
            accepted, dropped);
 }
 
+static const char *find_integration_dir(void)
+{
+    if (access("assets/shell-integration/bash-init.sh", R_OK) == 0) {
+        return "assets/shell-integration";
+    }
+    if (access("../assets/shell-integration/bash-init.sh", R_OK) == 0) {
+        return "../assets/shell-integration";
+    }
+    fprintf(stderr, "Could not locate assets/shell-integration/bash-init.sh\n");
+    exit(1);
+}
+
+static void write_text_file(const char *path, const char *content)
+{
+    FILE *fp = fopen(path, "w");
+    CHECK(fp != NULL);
+    CHECK(fputs(content, fp) >= 0);
+    CHECK(fclose(fp) == 0);
+}
+
+static void test_spawn_ex_working_dir_and_cwd(void)
+{
+    char tmpl[] = "/tmp/term_pty_cwd_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+
+    char *expected = realpath(dir, NULL);
+    CHECK(expected != NULL);
+
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = "/bin/bash",
+        .working_dir = expected,
+        .shell_integration = false,
+        .integration_dir = NULL,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+
+    char cwd_buf[512];
+    CHECK(pty_child_cwd(pty, cwd_buf, sizeof(cwd_buf)));
+    CHECK(strcmp(cwd_buf, expected) == 0);
+
+    /* Tiny buffer must fail safely without truncation claiming success */
+    char tiny[4];
+    CHECK(!pty_child_cwd(pty, tiny, sizeof(tiny)));
+    CHECK(tiny[0] == '\0');
+
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[65536];
+    size_t out_len = 0;
+    out[0] = '\0';
+
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd),
+             "echo __PWD=\"$(pwd)\"__VER=\"$TERM_PROGRAM_VERSION\"__\n");
+    send_all(io, cmd);
+
+    char needle[700];
+    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.5.0__", expected);
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
+
+    /* Verify pty_child_cwd tracks cd changes live */
+    send_all(io, "cd /tmp && echo __CD\"\"_DONE__\n");
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "__CD_DONE__",
+                          5000, NULL));
+    CHECK(pty_child_cwd(pty, cwd_buf, sizeof(cwd_buf)));
+    CHECK(strcmp(cwd_buf, "/tmp") == 0);
+
+    send_all(io, "\x04");
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Invalid working_dir falls back cleanly rather than failing spawn */
+    opts.working_dir = "/nonexistent/working/dir/xyz";
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    CHECK(pty_child_cwd(pty, cwd_buf, sizeof(cwd_buf)));
+    CHECK(cwd_buf[0] == '/');
+    CHECK(pty_close_and_reap(pty, 500) != -1);
+
+    free(expected);
+    CHECK(rmdir(dir) == 0);
+    printf("PASS: test_spawn_ex_working_dir_and_cwd\n");
+}
+
+static void test_spawn_ex_bash_shell_integration(void)
+{
+    const char *int_dir = find_integration_dir();
+
+    char home_tmpl[] = "/tmp/term_pty_home_XXXXXX";
+    char *tmp_home = mkdtemp(home_tmpl);
+    CHECK(tmp_home != NULL);
+
+    char bashrc_path[512];
+    snprintf(bashrc_path, sizeof(bashrc_path), "%s/.bashrc", tmp_home);
+    write_text_file(bashrc_path, "export HISTFILE=/dev/null\nexport MY_RC_MARKER='__BASHRC_OK__'\n");
+
+    char wd_tmpl[] = "/tmp/term_pty_si_wd_XXXXXX";
+    char *tmp_wd = mkdtemp(wd_tmpl);
+    CHECK(tmp_wd != NULL);
+
+    const char *orig_home = getenv("HOME");
+    char *saved_home = (orig_home != NULL) ? strdup(orig_home) : NULL;
+    CHECK(setenv("HOME", tmp_home, 1) == 0);
+
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = "/bin/bash",
+        .working_dir = tmp_wd,
+        .shell_integration = true,
+        .integration_dir = int_dir,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[65536];
+    size_t out_len = 0;
+    out[0] = '\0';
+
+    /* Expect OSC 133;A and OSC 7 automatically from initial prompt */
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "\033]133;A\033\\",
+                          5000, NULL));
+    CHECK(strstr(out, "\033]7;file://") != NULL);
+    CHECK(strstr(out, tmp_wd) != NULL);
+
+    /* User .bashrc must also have been sourced */
+    send_all(io, "echo \"${MY_RC_MARKER}\"\n");
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "__BASHRC_OK__",
+                          5000, NULL));
+
+    send_all(io, "\x04");
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    if (saved_home != NULL) {
+        CHECK(setenv("HOME", saved_home, 1) == 0);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+    char hist_path[512];
+    snprintf(hist_path, sizeof(hist_path), "%s/.bash_history", tmp_home);
+    (void)unlink(hist_path);
+    CHECK(unlink(bashrc_path) == 0);
+    CHECK(rmdir(tmp_home) == 0);
+    CHECK(rmdir(tmp_wd) == 0);
+    printf("PASS: test_spawn_ex_bash_shell_integration\n");
+}
+
+static void test_spawn_ex_zsh_shell_integration(void)
+{
+    const char *zsh_path = NULL;
+    if (access("/usr/bin/zsh", X_OK) == 0) {
+        zsh_path = "/usr/bin/zsh";
+    } else if (access("/bin/zsh", X_OK) == 0) {
+        zsh_path = "/bin/zsh";
+    }
+    if (zsh_path == NULL) {
+        printf("SKIP: test_spawn_ex_zsh_shell_integration (zsh not installed)\n");
+        return;
+    }
+
+    const char *int_dir = find_integration_dir();
+
+    char zdot_tmpl[] = "/tmp/term_pty_zdot_XXXXXX";
+    char *tmp_zdot = mkdtemp(zdot_tmpl);
+    CHECK(tmp_zdot != NULL);
+
+    char zshrc_path[512];
+    snprintf(zshrc_path, sizeof(zshrc_path), "%s/.zshrc", tmp_zdot);
+    write_text_file(zshrc_path, "unset HISTFILE\nexport MY_ZSH_MARKER='__ZSHRC_OK__'\n");
+
+    char wd_tmpl[] = "/tmp/term_pty_zsh_wd_XXXXXX";
+    char *tmp_wd = mkdtemp(wd_tmpl);
+    CHECK(tmp_wd != NULL);
+
+    const char *orig_zdot = getenv("ZDOTDIR");
+    char *saved_zdot = (orig_zdot != NULL) ? strdup(orig_zdot) : NULL;
+    CHECK(setenv("ZDOTDIR", tmp_zdot, 1) == 0);
+
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = zsh_path,
+        .working_dir = tmp_wd,
+        .shell_integration = true,
+        .integration_dir = int_dir,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[65536];
+    size_t out_len = 0;
+    out[0] = '\0';
+
+    /* Expect OSC 133;A and OSC 7 automatically from initial prompt */
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, "\033]133;A\033\\",
+                          5000, NULL));
+    CHECK(strstr(out, "\033]7;file://") != NULL);
+    CHECK(strstr(out, tmp_wd) != NULL);
+
+    /* User .zshrc sourced and ZDOTDIR restored cleanly */
+    send_all(io, "echo \"${MY_ZSH_MARKER}|${ZDOTDIR}|${TERMINAL_ORIG_ZDOTDIR:-UNSET}\"\n");
+    char needle[700];
+    snprintf(needle, sizeof(needle), "__ZSHRC_OK__|%s|UNSET", tmp_zdot);
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
+
+    send_all(io, "\x04");
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    if (saved_zdot != NULL) {
+        CHECK(setenv("ZDOTDIR", saved_zdot, 1) == 0);
+        free(saved_zdot);
+    } else {
+        unsetenv("ZDOTDIR");
+    }
+    char zhist_path[512];
+    snprintf(zhist_path, sizeof(zhist_path), "%s/.zsh_history", tmp_zdot);
+    (void)unlink(zhist_path);
+    CHECK(unlink(zshrc_path) == 0);
+    CHECK(rmdir(tmp_zdot) == 0);
+    CHECK(rmdir(tmp_wd) == 0);
+    printf("PASS: test_spawn_ex_zsh_shell_integration\n");
+}
+
 int main(void)
 {
     /* Match parent process policy: ignore SIGPIPE in parent, child resets it. */
@@ -427,6 +675,9 @@ int main(void)
     test_clean_shutdown_busy_child();
     test_heavy_output_backpressure();
     test_drop_if_full_rate_limit();
+    test_spawn_ex_working_dir_and_cwd();
+    test_spawn_ex_bash_shell_integration();
+    test_spawn_ex_zsh_shell_integration();
 
     /* NULL-safety smoke checks */
     io_thread_stop_and_join(NULL);
@@ -434,6 +685,10 @@ int main(void)
     CHECK(pty_master_fd(NULL) == -1);
     CHECK(pty_child_pid(NULL) == -1);
     CHECK(pty_is_exited(NULL));
+    int err = 0;
+    CHECK(pty_spawn_ex(NULL, &err) == NULL && err == EINVAL);
+    char buf[64];
+    CHECK(!pty_child_cwd(NULL, buf, sizeof(buf)));
 
     printf("ALL PTY TESTS PASSED\n");
     return 0;

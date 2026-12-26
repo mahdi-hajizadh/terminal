@@ -43,12 +43,22 @@ struct Terminal {
     uint32_t default_bg_rgb;
     uint32_t default_cursor_rgb;
 
+    /* OSC 4 256-color palette (0x00RRGGBB) */
+    uint32_t palette_rgb[256];
+
+    /* OSC 7 working directory (sanitized UTF-8, NUL-terminated) */
+    char cwd[TERM_MAX_CWD_BYTES + 1];
+
+    /* Monotonic BEL (0x07) counter */
+    uint64_t bell_count;
+
     /* Kitty Graphics Protocol state */
     TerminalGraphics *gfx;
     uint64_t last_gfx_sb_dropped;
 
     /* Modes */
     bool app_cursor_keys; /* DECCKM (?1) */
+    bool reverse_video;   /* DECSCNM (?5) */
     bool origin_mode;     /* DECOM (?6) */
     bool auto_wrap;       /* DECAWM (?7) */
     bool cursor_visible;  /* DECTCEM (?25) */
@@ -125,6 +135,7 @@ static void sync_view(Terminal *t)
     t->view.mouse_sgr = t->mouse_sgr;
     t->view.focus_events = t->focus_events;
     t->view.sync_output = t->sync_output;
+    t->view.reverse_video = t->reverse_video;
     t->view.kitty_kbd_flags = active_kbd_flags(sb);
     t->view.command_running = t->command_running;
     t->view.last_exit_code = t->last_exit_code;
@@ -211,6 +222,33 @@ static void restore_cursor_full(Terminal *t, ScreenBuffer *sb,
     t->charset_g0 = src->charset_g0;
     t->charset_g1 = src->charset_g1;
     t->active_gl = src->active_gl;
+}
+
+static void init_default_palette(Terminal *t)
+{
+    static const uint32_t ansi16[16] = {
+        0x000000u, 0xCD0000u, 0x00CD00u, 0xCDCD00u,
+        0x0000EEu, 0xCD00CDu, 0x00CDCDu, 0xE5E5E5u,
+        0x7F7F7Fu, 0xFF0000u, 0x00FF00u, 0xFFFF00u,
+        0x5C5CFFu, 0xFF00FFu, 0x00FFFFu, 0xFFFFFFu,
+    };
+    static const uint8_t cube_levels[6] = {0u, 95u, 135u, 175u, 215u, 255u};
+
+    for (int i = 0; i < 16; i++)
+        t->palette_rgb[i] = ansi16[i];
+
+    for (int i = 16; i < 232; i++) {
+        int v = i - 16;
+        uint32_t r = cube_levels[v / 36];
+        uint32_t g = cube_levels[(v / 6) % 6];
+        uint32_t b = cube_levels[v % 6];
+        t->palette_rgb[i] = (r << 16) | (g << 8) | b;
+    }
+
+    for (int i = 232; i < 256; i++) {
+        uint32_t gray = (uint32_t)(8 + 10 * (i - 232));
+        t->palette_rgb[i] = (gray << 16) | (gray << 8) | gray;
+    }
 }
 
 static void send_reply(Terminal *t, const char *str, size_t len)
@@ -372,6 +410,7 @@ static void on_execute(void *user, uint8_t ctrl)
 
     switch (ctrl) {
     case 0x07: /* BEL */
+        t->bell_count++;
         break;
     case 0x08: /* BS */
         sb->pending_wrap = false;
@@ -420,6 +459,7 @@ static void full_reset(Terminal *t)
     t->command_running = false;
     t->last_exit_code = 0;
     t->app_cursor_keys = false;
+    t->reverse_video = false;
     t->origin_mode = false;
     t->auto_wrap = true;
     t->cursor_visible = true;
@@ -477,6 +517,7 @@ static void soft_reset(Terminal *t)
     t->active_hyperlink_id = 0;
     t->attrs = 0;
     t->app_cursor_keys = false;
+    t->reverse_video = false;
     t->origin_mode = false;
     t->auto_wrap = true;
     t->cursor_visible = true;
@@ -816,6 +857,12 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
             case 1: /* DECCKM */
                 t->app_cursor_keys = enable;
                 break;
+            case 5: /* DECSCNM */
+                if (t->reverse_video != enable) {
+                    t->reverse_video = enable;
+                    t->generation++;
+                }
+                break;
             case 6: /* DECOM */
                 t->origin_mode = enable;
                 move_cursor_home(t);
@@ -884,34 +931,82 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
     }
 }
 
+static void handle_decrqm(Terminal *t, const TerminalCsi *csi)
+{
+    bool is_private = (csi->private_marker == '?');
+    if (!is_private && csi->private_marker != 0)
+        return;
+
+    int ps = csi_param_default(csi, 0, 0, false);
+    int pm = 0; /* 0 = unrecognized, 1 = set, 2 = reset */
+
+    if (is_private) {
+        switch (ps) {
+        case 1:    pm = t->app_cursor_keys ? 1 : 2; break;
+        case 5:    pm = t->reverse_video ? 1 : 2; break;
+        case 6:    pm = t->origin_mode ? 1 : 2; break;
+        case 7:    pm = t->auto_wrap ? 1 : 2; break;
+        case 9:    pm = (t->mouse_mode == TERM_MOUSE_X10) ? 1 : 2; break;
+        case 25:   pm = t->cursor_visible ? 1 : 2; break;
+        case 1000: pm = (t->mouse_mode == TERM_MOUSE_NORMAL) ? 1 : 2; break;
+        case 1002: pm = (t->mouse_mode == TERM_MOUSE_BUTTON) ? 1 : 2; break;
+        case 1003: pm = (t->mouse_mode == TERM_MOUSE_ANY) ? 1 : 2; break;
+        case 1004: pm = t->focus_events ? 1 : 2; break;
+        case 1006: pm = t->mouse_sgr ? 1 : 2; break;
+        case 1049: pm = t->alt_active ? 1 : 2; break;
+        case 2004: pm = t->bracketed_paste ? 1 : 2; break;
+        case 2026: pm = t->sync_output ? 1 : 2; break;
+        default:   pm = 0; break;
+        }
+    } else {
+        switch (ps) {
+        case 4:    pm = t->insert_mode ? 1 : 2; break;
+        default:   pm = 0; break;
+        }
+    }
+
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf),
+                     is_private ? "\x1b[?%d;%d$y" : "\x1b[%d;%d$y", ps, pm);
+    if (n > 0 && (size_t)n < sizeof(buf))
+        send_reply(t, buf, (size_t)n);
+}
+
 static void on_csi_dispatch(void *user, const TerminalCsi *csi)
 {
     Terminal *t = user;
     ScreenBuffer *sb = t->active;
 
     /* Handle supported single-intermediate CSI sequences. */
-    if (csi->intermediate_count == 1 && csi->private_marker == 0) {
-        if (csi->intermediates[0] == ' ' && csi->final_byte == 'q') {
-            /* DECSCUSR: CSI Ps SP q */
-            int ps = csi_param_default(csi, 0, 0, false);
-            TermCursorStyle style = t->cursor_style;
-            switch (ps) {
-            case 0:
-            case 1: style = TERM_CURSOR_BLOCK_BLINK; break;
-            case 2: style = TERM_CURSOR_BLOCK; break;
-            case 3: style = TERM_CURSOR_UNDERLINE_BLINK; break;
-            case 4: style = TERM_CURSOR_UNDERLINE; break;
-            case 5: style = TERM_CURSOR_BAR_BLINK; break;
-            case 6: style = TERM_CURSOR_BAR; break;
-            default: break;
+    if (csi->intermediate_count == 1) {
+        if (csi->intermediates[0] == '$' && csi->final_byte == 'p') {
+            /* DECRQM: CSI ? Ps $ p  /  CSI Ps $ p */
+            handle_decrqm(t, csi);
+            return;
+        }
+        if (csi->private_marker == 0) {
+            if (csi->intermediates[0] == ' ' && csi->final_byte == 'q') {
+                /* DECSCUSR: CSI Ps SP q */
+                int ps = csi_param_default(csi, 0, 0, false);
+                TermCursorStyle style = t->cursor_style;
+                switch (ps) {
+                case 0:
+                case 1: style = TERM_CURSOR_BLOCK_BLINK; break;
+                case 2: style = TERM_CURSOR_BLOCK; break;
+                case 3: style = TERM_CURSOR_UNDERLINE_BLINK; break;
+                case 4: style = TERM_CURSOR_UNDERLINE; break;
+                case 5: style = TERM_CURSOR_BAR_BLINK; break;
+                case 6: style = TERM_CURSOR_BAR; break;
+                default: break;
+                }
+                if (t->cursor_style != style) {
+                    t->cursor_style = style;
+                    t->generation++;
+                }
+            } else if (csi->intermediates[0] == '!' && csi->final_byte == 'p') {
+                /* DECSTR: CSI ! p */
+                soft_reset(t);
             }
-            if (t->cursor_style != style) {
-                t->cursor_style = style;
-                t->generation++;
-            }
-        } else if (csi->intermediates[0] == '!' && csi->final_byte == 'p') {
-            /* DECSTR: CSI ! p */
-            soft_reset(t);
         }
         return;
     }
@@ -1241,7 +1336,17 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             sb->csi_saved.pending_wrap = sb->pending_wrap;
         }
         break;
-    case 't': /* Window ops (e.g. CSI 22/23 t title stack) — safely ignored */
+    case 't': /* Window ops (XTWINOPS) */
+        {
+            int op = csi_param_default(csi, 0, 0, false);
+            if (op == 18 && csi->param_count == 1) {
+                char buf[64];
+                int n = snprintf(buf, sizeof(buf), "\x1b[8;%d;%dt",
+                                 sb->rows, sb->cols);
+                if (n > 0 && (size_t)n < sizeof(buf))
+                    send_reply(t, buf, (size_t)n);
+            }
+        }
         break;
     case 'u': /* Restore cursor position (RCP) */
         if (csi->param_count == 0) {
@@ -1439,6 +1544,131 @@ static bool base64_decode_strict(const uint8_t *in, size_t in_len,
     return true;
 }
 
+static int hex_val(uint8_t c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static size_t sanitize_utf8_text(const uint8_t *src, size_t src_len,
+                                 char *dst, size_t max_bytes)
+{
+    size_t pos = 0;
+    size_t out_len = 0;
+    while (pos < src_len) {
+        uint8_t b = src[pos];
+        if (b < 0x20u || b == 0x7Fu) {
+            pos++;
+            continue;
+        }
+        /* Strip UTF-8 encoded C1 controls: U+0080..U+009F -> 0xC2 0x80..0x9F */
+        if (b == 0xC2u && pos + 1 < src_len &&
+            src[pos + 1] >= 0x80u && src[pos + 1] <= 0x9Fu) {
+            pos += 2;
+            continue;
+        }
+        size_t slen = utf8_seq_len(b);
+        if (slen == 0 || pos + slen > src_len) {
+            pos++;
+            continue;
+        }
+        bool valid = true;
+        for (size_t k = 1; k < slen; k++) {
+            if ((src[pos + k] & 0xC0u) != 0x80u) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            pos++;
+            continue;
+        }
+        if (out_len + slen > max_bytes)
+            break;
+        memcpy(dst + out_len, src + pos, slen);
+        out_len += slen;
+        pos += slen;
+    }
+    dst[out_len] = '\0';
+    return out_len;
+}
+
+static void handle_osc4(Terminal *t, const uint8_t *payload, size_t plen)
+{
+    size_t pos = 0;
+    while (pos < plen) {
+        unsigned idx = 0;
+        bool has_digit = false;
+        while (pos < plen && payload[pos] >= '0' && payload[pos] <= '9') {
+            has_digit = true;
+            if (idx < 1000u)
+                idx = idx * 10u + (unsigned)(payload[pos] - '0');
+            pos++;
+        }
+        if (!has_digit || pos >= plen || payload[pos] != ';')
+            return;
+        pos++; /* skip ';' */
+
+        size_t spec_start = pos;
+        while (pos < plen && payload[pos] != ';')
+            pos++;
+        size_t spec_len = pos - spec_start;
+        if (pos < plen && payload[pos] == ';')
+            pos++;
+
+        if (idx < 256u && spec_len == 1u && payload[spec_start] == '?') {
+            uint32_t rgb = t->palette_rgb[idx];
+            unsigned r = (unsigned)((rgb >> 16) & 0xFFu) * 0x0101u;
+            unsigned g = (unsigned)((rgb >> 8) & 0xFFu) * 0x0101u;
+            unsigned b = (unsigned)(rgb & 0xFFu) * 0x0101u;
+            char reply[64];
+            int n = snprintf(reply, sizeof(reply),
+                             "\x1b]4;%u;rgb:%04x/%04x/%04x\x1b\\", idx, r, g, b);
+            if (n > 0 && (size_t)n < sizeof(reply))
+                send_reply(t, reply, (size_t)n);
+        }
+    }
+}
+
+static void handle_osc7(Terminal *t, const uint8_t *payload, size_t plen, bool truncated)
+{
+    if (truncated || plen < 8u)
+        return;
+    if (!ascii_ieq_prefix((const char *)payload, plen, "file://"))
+        return;
+
+    /* Find first '/' after host (file://<host>/<path>). */
+    const uint8_t *path_start = memchr(payload + 7u, '/', plen - 7u);
+    if (!path_start)
+        return;
+
+    size_t enc_len = (size_t)((payload + plen) - path_start);
+    uint8_t decoded[TERM_MAX_CWD_BYTES];
+    size_t dlen = 0;
+
+    for (size_t i = 0; i < enc_len && dlen < TERM_MAX_CWD_BYTES; i++) {
+        uint8_t b = path_start[i];
+        if (b == '%' && i + 2 < enc_len) {
+            int hi = hex_val(path_start[i + 1]);
+            int lo = hex_val(path_start[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                decoded[dlen++] = (uint8_t)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        decoded[dlen++] = b;
+    }
+
+    char clean[TERM_MAX_CWD_BYTES + 1];
+    size_t clen = sanitize_utf8_text(decoded, dlen, clean, TERM_MAX_CWD_BYTES);
+    if (clen > 0 && clean[0] == '/') {
+        memcpy(t->cwd, clean, clen + 1u);
+    }
+}
+
 static void handle_osc_color_query(Terminal *t, unsigned cmd, uint32_t rgb)
 {
     unsigned r = (unsigned)((rgb >> 16) & 0xFFu) * 0x0101u;
@@ -1534,6 +1764,16 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
     const uint8_t *payload = data + pos;
     size_t plen = len - pos;
 
+    if (cmd == 4) {
+        handle_osc4(t, payload, plen);
+        return;
+    }
+
+    if (cmd == 7) {
+        handle_osc7(t, payload, plen, truncated);
+        return;
+    }
+
     if (cmd == 8) {
         /* OSC 8 ; params ; URI */
         const uint8_t *sep = memchr(payload, ';', plen);
@@ -1594,45 +1834,7 @@ static void on_osc_dispatch(void *user, const uint8_t *data, size_t len, bool tr
     /* Sanitize: strip C0 (0x00..0x1F), DEL (0x7F), and UTF-8 C1 (U+0080..U+009F),
      * capping at TERM_MAX_TITLE_BYTES without splitting multibyte UTF-8. */
     char out[TERM_MAX_TITLE_BYTES + 1];
-    size_t out_len = 0;
-
-    while (pos < len) {
-        uint8_t b = data[pos];
-        if (b < 0x20u || b == 0x7Fu) {
-            pos++;
-            continue;
-        }
-        /* Strip UTF-8 encoded C1 controls: U+0080..U+009F -> 0xC2 0x80..0x9F */
-        if (b == 0xC2u && pos + 1 < len &&
-            data[pos + 1] >= 0x80u && data[pos + 1] <= 0x9Fu) {
-            pos += 2;
-            continue;
-        }
-        size_t slen = utf8_seq_len(b);
-        if (slen == 0 || pos + slen > len) {
-            pos++;
-            continue;
-        }
-        /* Verify continuation bytes for safety. */
-        bool valid = true;
-        for (size_t k = 1; k < slen; k++) {
-            if ((data[pos + k] & 0xC0u) != 0x80u) {
-                valid = false;
-                break;
-            }
-        }
-        if (!valid) {
-            pos++;
-            continue;
-        }
-        if (out_len + slen > TERM_MAX_TITLE_BYTES)
-            break;
-        memcpy(out + out_len, data + pos, slen);
-        out_len += slen;
-        pos += slen;
-    }
-
-    out[out_len] = '\0';
+    (void)sanitize_utf8_text(payload, plen, out, TERM_MAX_TITLE_BYTES);
     t->config.title(t->config.user, out);
 }
 
@@ -1725,6 +1927,7 @@ Terminal *terminal_create(const TerminalConfig *config)
         t->default_bg_rgb = config->default_bg_rgb & 0x00FFFFFFu;
         t->default_cursor_rgb = config->default_cursor_rgb & 0x00FFFFFFu;
     }
+    init_default_palette(t);
     t->auto_wrap = true;
     t->cursor_visible = true;
     t->cursor_style = TERM_CURSOR_BLOCK;
@@ -1732,6 +1935,7 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->mouse_sgr = false;
     t->focus_events = false;
     t->sync_output = false;
+    t->reverse_video = false;
     t->generation = 1;
 
     TerminalParserCallbacks cbs = {
@@ -1872,6 +2076,11 @@ bool terminal_focus_events(const Terminal *t)
     return t ? t->focus_events : false;
 }
 
+bool terminal_reverse_video(const Terminal *t)
+{
+    return t ? t->reverse_video : false;
+}
+
 TermCursorStyle terminal_cursor_style(const Terminal *t)
 {
     return t ? t->cursor_style : TERM_CURSOR_BLOCK;
@@ -1887,6 +2096,16 @@ const char *terminal_hyperlink_uri(const Terminal *t, uint16_t id)
     if (!t || id == 0 || (size_t)id > t->hyperlink_count)
         return NULL;
     return t->hyperlink_uris[id - 1u];
+}
+
+const char *terminal_cwd(const Terminal *t)
+{
+    return t ? t->cwd : "";
+}
+
+uint64_t terminal_bell_count(const Terminal *t)
+{
+    return t ? t->bell_count : 0u;
 }
 
 bool terminal_command_running(const Terminal *t)
@@ -1942,6 +2161,34 @@ void terminal_set_default_colors(Terminal *t,
     t->default_fg_rgb = fg_rgb & 0x00FFFFFFu;
     t->default_bg_rgb = bg_rgb & 0x00FFFFFFu;
     t->default_cursor_rgb = cursor_rgb & 0x00FFFFFFu;
+}
+
+void terminal_set_palette_color(Terminal *t, int index, uint32_t rgb)
+{
+    if (!t || index < 0 || index >= 256)
+        return;
+    t->palette_rgb[index] = rgb & 0x00FFFFFFu;
+}
+
+void terminal_clear_scrollback(Terminal *t)
+{
+    if (!t)
+        return;
+    int old_sb = t->primary.sb_count;
+    screen_clear_scrollback(&t->primary);
+    if (t->gfx && old_sb > 0)
+        gfx_on_scrollback_prune(t->gfx, old_sb);
+    t->generation++;
+    sync_view(t);
+}
+
+void terminal_reset(Terminal *t)
+{
+    if (!t)
+        return;
+    terminal_parser_reset(&t->parser);
+    full_reset(t);
+    sync_view(t);
 }
 
 const TerminalGraphics *terminal_graphics(const Terminal *t)

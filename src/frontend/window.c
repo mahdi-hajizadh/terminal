@@ -10,8 +10,8 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
 
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (!SDL_CreateWindowAndRenderer(title ? title : "terminal",
-                                    init_w > 0 ? init_w : 900,
-                                    init_h > 0 ? init_h : 560,
+                                    init_w > 0 ? init_w : TERM_CFG_DEFAULT_WINDOW_WIDTH,
+                                    init_h > 0 ? init_h : TERM_CFG_DEFAULT_WINDOW_HEIGHT,
                                     flags,
                                     &win->window,
                                     &win->renderer)) {
@@ -24,7 +24,9 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
 
     win->cursor_default = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
     win->cursor_pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
-    win->using_pointer_cursor = false;
+    win->cursor_ew_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+    win->cursor_ns_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+    win->cursor_kind = TERM_CURSOR_KIND_DEFAULT;
 
     window_update_metrics(win);
     win->active = true;
@@ -32,16 +34,36 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
     return true;
 }
 
-void window_set_pointer_cursor(TermWindow *win, bool pointer)
+void window_set_cursor_kind(TermWindow *win, TermCursorKind kind)
 {
-    if (!win || win->using_pointer_cursor == pointer) {
+    if (!win || win->cursor_kind == kind) {
         return;
     }
-    SDL_Cursor *target = pointer ? win->cursor_pointer : win->cursor_default;
+    SDL_Cursor *target = win->cursor_default;
+    switch (kind) {
+    case TERM_CURSOR_KIND_POINTER:
+        target = win->cursor_pointer ? win->cursor_pointer : win->cursor_default;
+        break;
+    case TERM_CURSOR_KIND_EW_RESIZE:
+        target = win->cursor_ew_resize ? win->cursor_ew_resize : win->cursor_default;
+        break;
+    case TERM_CURSOR_KIND_NS_RESIZE:
+        target = win->cursor_ns_resize ? win->cursor_ns_resize : win->cursor_default;
+        break;
+    case TERM_CURSOR_KIND_DEFAULT:
+    default:
+        target = win->cursor_default;
+        break;
+    }
     if (target) {
         (void)SDL_SetCursor(target);
-        win->using_pointer_cursor = pointer;
+        win->cursor_kind = kind;
     }
+}
+
+void window_set_pointer_cursor(TermWindow *win, bool pointer)
+{
+    window_set_cursor_kind(win, pointer ? TERM_CURSOR_KIND_POINTER : TERM_CURSOR_KIND_DEFAULT);
 }
 
 void window_update_metrics(TermWindow *win)
@@ -161,6 +183,14 @@ void window_destroy(TermWindow *win)
     if (win->cursor_pointer) {
         SDL_DestroyCursor(win->cursor_pointer);
         win->cursor_pointer = NULL;
+    }
+    if (win->cursor_ew_resize) {
+        SDL_DestroyCursor(win->cursor_ew_resize);
+        win->cursor_ew_resize = NULL;
+    }
+    if (win->cursor_ns_resize) {
+        SDL_DestroyCursor(win->cursor_ns_resize);
+        win->cursor_ns_resize = NULL;
     }
     if (win->renderer) {
         SDL_DestroyRenderer(win->renderer);

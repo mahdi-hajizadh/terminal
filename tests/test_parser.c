@@ -775,6 +775,53 @@ static void test_v04_apc_and_large_osc52(void)
     free(buf);
 }
 
+static void test_v05_sequences(void)
+{
+    EventLog log;
+
+    /* DECRQM (private & ANSI), CSI 18 t, OSC 7, OSC 4 */
+    const uint8_t seq[] =
+        "\x1b[?2004$p"
+        "\x1b[4$p"
+        "\x1b[?1006$p"
+        "\x1b[18t"
+        "\x1b]7;file://host/home/user/%D8%B3%D9%84%D8%A7%D9%85%20world\x07"
+        "\x1b]4;1;?\x1b\\";
+    run_split_checks(seq, sizeof(seq) - 1u, &log);
+    CHECK(log.count == 6u);
+
+    CHECK(log.items[0].kind == EV_CSI &&
+          log.items[0].csi.private_marker == '?' &&
+          log.items[0].csi.intermediate_count == 1u &&
+          log.items[0].csi.intermediates[0] == '$' &&
+          log.items[0].csi.final_byte == 'p' &&
+          log.items[0].csi.params[0].value == 2004u);
+    CHECK(log.items[1].kind == EV_CSI &&
+          log.items[1].csi.private_marker == 0 &&
+          log.items[1].csi.intermediate_count == 1u &&
+          log.items[1].csi.intermediates[0] == '$' &&
+          log.items[1].csi.final_byte == 'p' &&
+          log.items[1].csi.params[0].value == 4u);
+    CHECK(log.items[2].kind == EV_CSI &&
+          log.items[2].csi.private_marker == '?' &&
+          log.items[2].csi.intermediate_count == 1u &&
+          log.items[2].csi.intermediates[0] == '$' &&
+          log.items[2].csi.final_byte == 'p' &&
+          log.items[2].csi.params[0].value == 1006u);
+    CHECK(log.items[3].kind == EV_CSI &&
+          log.items[3].csi.private_marker == 0 &&
+          log.items[3].csi.intermediate_count == 0u &&
+          log.items[3].csi.final_byte == 't' &&
+          log.items[3].csi.params[0].value == 18u);
+    CHECK(log.items[4].kind == EV_OSC && !log.items[4].osc_truncated &&
+          log.items[4].osc_len > 2u &&
+          memcmp(log.items[4].osc_data, "7;file://host/", 14u) == 0);
+    CHECK(log.items[5].kind == EV_OSC && !log.items[5].osc_truncated &&
+          log.items[5].osc_len == 5u &&
+          memcmp(log.items[5].osc_data, "4;1;?", 5u) == 0);
+    log_free(&log);
+}
+
 int main(void)
 {
     test_ascii_hot_path_and_utf8_ground();
@@ -786,6 +833,7 @@ int main(void)
     test_osc_edge_cases_and_null_callbacks();
     test_v02_sequences();
     test_v04_apc_and_large_osc52();
+    test_v05_sequences();
     printf("test_parser: all tests passed\n");
     return 0;
 }

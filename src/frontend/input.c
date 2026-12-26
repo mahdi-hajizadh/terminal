@@ -8,12 +8,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static bool pt_in_rect(SDL_Rect r, int x, int y)
+{
+    return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
 void input_ctx_init(TermInputCtx *ctx)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->last_mouse_btn = -1;
     ctx->last_mouse_row = -1;
     ctx->last_mouse_col = -1;
+    ctx->hover_tab_close_idx = -1;
+    ctx->dragging_tab_idx = -1;
+    ctx->ctx_menu.hover_idx = -1;
     bidi_layout_init(&ctx->bidi_scratch);
 }
 
@@ -21,6 +29,47 @@ void input_ctx_destroy(TermInputCtx *ctx)
 {
     if (!ctx) return;
     bidi_layout_free(&ctx->bidi_scratch);
+}
+
+void input_reset_layout_refs(TermInputCtx *ctx)
+{
+    if (!ctx) return;
+    ctx->drag_divider = NULL;
+    ctx->drag_divider_vertical = false;
+    ctx->layout_dirty = false;
+    ctx->dragging_tab_idx = -1;
+    ctx->tab_drag_active = false;
+    ctx->hover_tab_close_idx = -1;
+    ctx->hover_tab_plus = false;
+    ctx->ctx_menu.open = false;
+    ctx->ctx_menu.hover_idx = -1;
+    if (ctx->win) {
+        window_set_cursor_kind(ctx->win, TERM_CURSOR_KIND_DEFAULT);
+    }
+}
+
+void input_dismiss_context_menu(TermInputCtx *ctx)
+{
+    if (!ctx || !ctx->ctx_menu.open) return;
+    ctx->ctx_menu.open = false;
+    ctx->ctx_menu.hover_idx = -1;
+    if (ctx->needs_redraw) *ctx->needs_redraw = true;
+}
+
+TermAction input_take_pending_action(TermInputCtx *ctx)
+{
+    TermAction act = { TERM_ACTION_NONE, 0 };
+    if (!ctx) return act;
+    act = ctx->pending_action;
+    ctx->pending_action = (TermAction){ TERM_ACTION_NONE, 0 };
+    return act;
+}
+
+bool input_take_layout_dirty(TermInputCtx *ctx)
+{
+    if (!ctx || !ctx->layout_dirty) return false;
+    ctx->layout_dirty = false;
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -49,7 +98,6 @@ static void open_uri_safe(const char *uri)
         int st = 0;
         (void)waitpid(pid, &st, 0);
     } else if (pid == 0) {
-        /* Detach child into its own session; double-fork prevents zombies. */
         (void)setsid();
         pid_t grand = fork();
         if (grand == 0) {
@@ -214,6 +262,106 @@ char *input_sanitize_paste(const char *src,
 }
 
 /* --------------------------------------------------------------------------
+ * Custom keybind matching helper
+ * -------------------------------------------------------------------------- */
+
+static uint8_t sdl_mod_to_kb_mod(SDL_Keymod mod)
+{
+    uint8_t m = 0;
+    bool ralt = (mod & SDL_KMOD_RALT) != 0;
+    bool lalt = (mod & SDL_KMOD_LALT) != 0 && !ralt;
+    if (mod & SDL_KMOD_CTRL)  m |= TERM_MOD_CTRL;
+    if (mod & SDL_KMOD_SHIFT) m |= TERM_MOD_SHIFT;
+    if (lalt)                 m |= TERM_MOD_ALT;
+    if (mod & SDL_KMOD_GUI)   m |= TERM_MOD_SUPER;
+    return m;
+}
+
+static const char *sdl_key_to_name(SDL_Keycode key, char buf[24])
+{
+    switch (key) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:   return "enter";
+    case SDLK_ESCAPE:     return "escape";
+    case SDLK_TAB:        return "tab";
+    case SDLK_BACKSPACE:  return "backspace";
+    case SDLK_SPACE:      return "space";
+    case SDLK_DELETE:     return "delete";
+    case SDLK_INSERT:     return "insert";
+    case SDLK_HOME:       return "home";
+    case SDLK_END:        return "end";
+    case SDLK_PAGEUP:     return "pageup";
+    case SDLK_PAGEDOWN:   return "pagedown";
+    case SDLK_UP:         return "up";
+    case SDLK_DOWN:       return "down";
+    case SDLK_LEFT:       return "left";
+    case SDLK_RIGHT:      return "right";
+    case SDLK_KP_PLUS:    return "+";
+    case SDLK_KP_MINUS:   return "-";
+    case SDLK_KP_0:       return "0";
+    case SDLK_F1:  return "f1";
+    case SDLK_F2:  return "f2";
+    case SDLK_F3:  return "f3";
+    case SDLK_F4:  return "f4";
+    case SDLK_F5:  return "f5";
+    case SDLK_F6:  return "f6";
+    case SDLK_F7:  return "f7";
+    case SDLK_F8:  return "f8";
+    case SDLK_F9:  return "f9";
+    case SDLK_F10: return "f10";
+    case SDLK_F11: return "f11";
+    case SDLK_F12: return "f12";
+    default: break;
+    }
+
+    if (key >= SDLK_A && key <= SDLK_Z) {
+        buf[0] = (char)('a' + (key - SDLK_A));
+        buf[1] = '\0';
+        return buf;
+    }
+    if (key >= 0x21u && key <= 0x7Eu) {
+        char c = (char)key;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        buf[0] = c;
+        buf[1] = '\0';
+        return buf;
+    }
+    return NULL;
+}
+
+static TermAction kb_action_to_term_action(TermInputCtx *ctx, TermKeybindAction kb)
+{
+    switch (kb) {
+    case TERM_KB_NEW_TAB:          return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+    case TERM_KB_CLOSE_PANE:       return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+    case TERM_KB_SPLIT_RIGHT:      return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
+    case TERM_KB_SPLIT_DOWN:       return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
+    case TERM_KB_NEXT_TAB:         return (TermAction){ TERM_ACTION_NEXT_TAB, 0 };
+    case TERM_KB_PREV_TAB:         return (TermAction){ TERM_ACTION_PREV_TAB, 0 };
+    case TERM_KB_FOCUS_LEFT:       return (TermAction){ TERM_ACTION_FOCUS_LEFT, 0 };
+    case TERM_KB_FOCUS_RIGHT:      return (TermAction){ TERM_ACTION_FOCUS_RIGHT, 0 };
+    case TERM_KB_FOCUS_UP:         return (TermAction){ TERM_ACTION_FOCUS_UP, 0 };
+    case TERM_KB_FOCUS_DOWN:       return (TermAction){ TERM_ACTION_FOCUS_DOWN, 0 };
+    case TERM_KB_COPY:             input_copy_selection(ctx); return (TermAction){ TERM_ACTION_NONE, 0 };
+    case TERM_KB_PASTE:            input_paste_clipboard(ctx); return (TermAction){ TERM_ACTION_NONE, 0 };
+    case TERM_KB_SEARCH:           return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
+    case TERM_KB_PROMPT_PREV:      return (TermAction){ TERM_ACTION_PROMPT_PREV, 0 };
+    case TERM_KB_PROMPT_NEXT:      return (TermAction){ TERM_ACTION_PROMPT_NEXT, 0 };
+    case TERM_KB_ZOOM_IN:          return (TermAction){ TERM_ACTION_ZOOM_IN, 0 };
+    case TERM_KB_ZOOM_OUT:         return (TermAction){ TERM_ACTION_ZOOM_OUT, 0 };
+    case TERM_KB_ZOOM_RESET:       return (TermAction){ TERM_ACTION_ZOOM_RESET, 0 };
+    case TERM_KB_RELOAD_CONFIG:    return (TermAction){ TERM_ACTION_RELOAD_CONFIG, 0 };
+    case TERM_KB_TOGGLE_INSPECTOR: return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
+    case TERM_KB_CYCLE_THEME:      return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
+    case TERM_KB_CLEAR_SCROLLBACK: return (TermAction){ TERM_ACTION_CLEAR_SCROLLBACK, 0 };
+    case TERM_KB_RESET_TERMINAL:   return (TermAction){ TERM_ACTION_RESET_TERMINAL, 0 };
+    case TERM_KB_NOOP:
+    case TERM_KB_NONE:
+    default:                       return (TermAction){ TERM_ACTION_NONE, 0 };
+    }
+}
+
+/* --------------------------------------------------------------------------
  * Sending helpers & mouse protocol encoding
  * -------------------------------------------------------------------------- */
 
@@ -273,7 +421,6 @@ static bool try_send_kitty_key(TermInputCtx *ctx,
     int m = 1 + (shift ? 1 : 0) + (lalt ? 2 : 0) + (ctrl ? 4 : 0);
     bool report_all = (kflags & 8u) != 0;
 
-    /* Functional CSI u keys */
     switch (key) {
     case SDLK_ESCAPE:
         return send_kitty_csi_u(ctx, 27u, m);
@@ -291,7 +438,6 @@ static bool try_send_kitty_key(TermInputCtx *ctx,
         break;
     }
 
-    /* Arrows / Home / End / Tilde keys with modifiers */
     if (m > 1) {
         char buf[32];
         int n = 0;
@@ -314,7 +460,6 @@ static bool try_send_kitty_key(TermInputCtx *ctx,
         }
     }
 
-    /* Printable ASCII under Ctrl / Alt or REPORT_ALL_KEYS */
     if (key >= 0x20u && key <= 0x7Eu) {
         if (ctrl || lalt || report_all) {
             return send_kitty_csi_u(ctx, (uint32_t)key, m);
@@ -478,6 +623,60 @@ void input_handle_focus(TermInputCtx *ctx, bool gained)
 }
 
 /* --------------------------------------------------------------------------
+ * Context menu helpers
+ * -------------------------------------------------------------------------- */
+
+static void open_context_menu(TermInputCtx *ctx, uint64_t target_pane_id, int px_x, int px_y)
+{
+    if (!ctx || !ctx->win) return;
+    float scale = ctx->win->display_scale > 0.0f ? ctx->win->display_scale : 1.0f;
+
+    TermContextMenu *m = &ctx->ctx_menu;
+    m->open = true;
+    m->target_pane_id = target_pane_id;
+    m->hover_idx = -1;
+    m->width_px = (int)lroundf(236.0f * scale);
+    m->item_h_px = (int)lroundf(26.0f * scale);
+    m->pad_y_px = (int)lroundf(6.0f * scale);
+    m->sep_h_px = (int)lroundf(9.0f * scale);
+    m->height_px = m->pad_y_px * 2 + m->item_h_px * TERM_CTX_MENU_COUNT + m->sep_h_px * 3;
+
+    int margin = (int)lroundf(4.0f * scale);
+    int x = px_x;
+    int y = px_y;
+    if (x + m->width_px + margin > ctx->win->px_w) {
+        x = ctx->win->px_w - m->width_px - margin;
+    }
+    if (y + m->height_px + margin > ctx->win->px_h) {
+        y = ctx->win->px_h - m->height_px - margin;
+    }
+    if (x < margin) x = margin;
+    if (y < margin) y = margin;
+    m->x_px = x;
+    m->y_px = y;
+
+    window_set_cursor_kind(ctx->win, TERM_CURSOR_KIND_DEFAULT);
+    if (ctx->needs_redraw) *ctx->needs_redraw = true;
+}
+
+static TermAction menu_index_to_action(int idx)
+{
+    switch (idx) {
+    case 0: return (TermAction){ TERM_ACTION_COPY, 0 };
+    case 1: return (TermAction){ TERM_ACTION_PASTE, 0 };
+    case 2: return (TermAction){ TERM_ACTION_SPLIT_VERT, 0 };
+    case 3: return (TermAction){ TERM_ACTION_SPLIT_HORIZ, 0 };
+    case 4: return (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+    case 5: return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
+    case 6: return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
+    case 7: return (TermAction){ TERM_ACTION_CLEAR_SCROLLBACK, 0 };
+    case 8: return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
+    case 9: return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
+    default: return (TermAction){ TERM_ACTION_NONE, 0 };
+    }
+}
+
+/* --------------------------------------------------------------------------
  * Keyboard & text input
  * -------------------------------------------------------------------------- */
 
@@ -494,9 +693,23 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
     bool lalt = (mod & SDL_KMOD_LALT) != 0 && !ralt;
     bool gui = (mod & SDL_KMOD_GUI) != 0;
 
+    /* Check user custom keybindings FIRST (can remap or unbind via noop) */
+    if (ctx->cfg && ctx->cfg->keybind_count > 0) {
+        char kbuf[24];
+        const char *kname = sdl_key_to_name(key, kbuf);
+        if (kname) {
+            bool matched = false;
+            uint8_t mods = sdl_mod_to_kb_mod(mod);
+            TermKeybindAction kb = config_match_keybind(ctx->cfg, mods, kname, &matched);
+            if (matched) {
+                return kb_action_to_term_action(ctx, kb);
+            }
+        }
+    }
+
     if (gui) return none;
 
-    /* Ctrl+Shift shortcuts */
+    /* Built-in Ctrl+Shift shortcuts */
     if (ctrl && shift && !lalt && !ralt) {
         switch (key) {
         case SDLK_C:      input_copy_selection(ctx); return none;
@@ -507,6 +720,7 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
         case SDLK_W:      return (TermAction){ TERM_ACTION_CLOSE_PANE, 0 };
         case SDLK_R:      return (TermAction){ TERM_ACTION_RELOAD_CONFIG, 0 };
         case SDLK_F:      return (TermAction){ TERM_ACTION_SEARCH_TOGGLE, 0 };
+        case SDLK_I:      return (TermAction){ TERM_ACTION_TOGGLE_INSPECTOR, 0 };
         case SDLK_UP:     return (TermAction){ TERM_ACTION_PROMPT_PREV, 0 };
         case SDLK_DOWN:   return (TermAction){ TERM_ACTION_PROMPT_NEXT, 0 };
         case SDLK_TAB:    return (TermAction){ TERM_ACTION_PREV_TAB, 0 };
@@ -514,6 +728,11 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
         case SDLK_EQUALS: return (TermAction){ TERM_ACTION_ZOOM_IN, 0 };
         default: break;
         }
+    }
+
+    /* Built-in Ctrl+Alt+T theme cycling */
+    if (ctrl && lalt && !shift && !ralt && key == SDLK_T) {
+        return (TermAction){ TERM_ACTION_CYCLE_THEME, 0 };
     }
 
     if (ctrl && !lalt && !ralt && key == SDLK_TAB) {
@@ -563,7 +782,6 @@ TermAction input_handle_key_down(TermInputCtx *ctx, const SDL_KeyboardEvent *ev)
         }
     }
 
-    /* Kitty Keyboard Protocol encoding when active */
     uint32_t kflags = terminal_kitty_kbd_flags(ctx->pane->term);
     if (kflags != 0 && try_send_kitty_key(ctx, key, shift, lalt, ctrl, kflags)) {
         return none;
@@ -642,7 +860,6 @@ void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev)
     bool ralt = (mod & SDL_KMOD_RALT) != 0;
     if (!ralt && (mod & (SDL_KMOD_CTRL | SDL_KMOD_LALT | SDL_KMOD_GUI)) != 0) return;
 
-    /* Avoid duplicating ASCII already emitted as CSI u when REPORT_ALL_KEYS (bit 8) is set */
     uint32_t kflags = terminal_kitty_kbd_flags(ctx->pane->term);
     if ((kflags & 8u) != 0 && ev->text[1] == '\0' && (uint8_t)ev->text[0] < 0x80u) {
         return;
@@ -652,16 +869,75 @@ void input_handle_text_input(TermInputCtx *ctx, const SDL_TextInputEvent *ev)
 }
 
 /* --------------------------------------------------------------------------
- * Mouse tab click, pane focus, OSC 8 hyperlinks, mouse reporting, selection
+ * Mouse: context menu, tab bar, split dividers, hyperlinks, mouse reporting
  * -------------------------------------------------------------------------- */
 
-static void update_hover_hyperlink(TermInputCtx *ctx, float log_x, float log_y)
+static void update_hover_state(TermInputCtx *ctx, float log_x, float log_y)
 {
     if (!ctx || !ctx->ws || !ctx->win || !ctx->font) return;
     float px_x = 0.0f, px_y = 0.0f;
     window_log_to_px(ctx->win, log_x, log_y, &px_x, &px_y);
-    TermPane *pane = workspace_pane_at_pixel(ctx->ws, (int)px_x, (int)px_y);
+    int ix = (int)px_x;
+    int iy = (int)px_y;
 
+    float scale = ctx->win->display_scale > 0.0f ? ctx->win->display_scale : 1.0f;
+    int tab_bar_h = workspace_tab_bar_height(ctx->ws, ctx->cfg, scale);
+
+    /* Tab bar hover state (+ and x buttons) */
+    int new_hover_close = -1;
+    bool new_hover_plus = false;
+    if (tab_bar_h > 0 && iy >= 0 && iy < tab_bar_h) {
+        TermTabBarLayout lay;
+        workspace_tab_bar_layout(ctx->ws, ctx->win->px_w, tab_bar_h, scale, &lay);
+        if (pt_in_rect(lay.plus_rect, ix, iy)) {
+            new_hover_plus = true;
+        } else {
+            for (int i = 0; i < lay.tab_count; i++) {
+                if (pt_in_rect(lay.close_rects[i], ix, iy)) {
+                    new_hover_close = i;
+                    break;
+                }
+            }
+        }
+        if (new_hover_close != ctx->hover_tab_close_idx || new_hover_plus != ctx->hover_tab_plus) {
+            ctx->hover_tab_close_idx = new_hover_close;
+            ctx->hover_tab_plus = new_hover_plus;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        if (ctx->hover_pane_id != 0 || ctx->hover_hyperlink_id != 0) {
+            ctx->hover_pane_id = 0;
+            ctx->hover_hyperlink_id = 0;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        window_set_cursor_kind(ctx->win,
+                               (new_hover_plus || new_hover_close >= 0)
+                                   ? TERM_CURSOR_KIND_POINTER
+                                   : TERM_CURSOR_KIND_DEFAULT);
+        return;
+    }
+
+    if (ctx->hover_tab_close_idx != -1 || ctx->hover_tab_plus) {
+        ctx->hover_tab_close_idx = -1;
+        ctx->hover_tab_plus = false;
+        if (ctx->needs_redraw) *ctx->needs_redraw = true;
+    }
+
+    /* Split divider hover cursor (EW / NS resize) */
+    TermLayoutNode *div_node = NULL;
+    bool is_vert = false;
+    if (layout_hit_divider(workspace_active_tab(ctx->ws), ix, iy, &div_node, &is_vert)) {
+        if (ctx->hover_pane_id != 0 || ctx->hover_hyperlink_id != 0) {
+            ctx->hover_pane_id = 0;
+            ctx->hover_hyperlink_id = 0;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        window_set_cursor_kind(ctx->win,
+                               is_vert ? TERM_CURSOR_KIND_EW_RESIZE : TERM_CURSOR_KIND_NS_RESIZE);
+        return;
+    }
+
+    /* OSC 8 hyperlink hover */
+    TermPane *pane = workspace_pane_at_pixel(ctx->ws, ix, iy);
     uint64_t new_pane_id = 0;
     uint16_t new_hl = 0;
     if (pane && pane->term) {
@@ -682,9 +958,10 @@ static void update_hover_hyperlink(TermInputCtx *ctx, float log_x, float log_y)
     if (new_pane_id != ctx->hover_pane_id || new_hl != ctx->hover_hyperlink_id) {
         ctx->hover_pane_id = new_pane_id;
         ctx->hover_hyperlink_id = new_hl;
-        window_set_pointer_cursor(ctx->win, new_hl != 0);
         if (ctx->needs_redraw) *ctx->needs_redraw = true;
     }
+    window_set_cursor_kind(ctx->win,
+                           new_hl != 0 ? TERM_CURSOR_KIND_POINTER : TERM_CURSOR_KIND_DEFAULT);
 }
 
 bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEvent *ev)
@@ -693,30 +970,90 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
 
     float px_x = 0.0f, px_y = 0.0f;
     window_log_to_px(ctx->win, ev->x, ev->y, &px_x, &px_y);
+    int ix = (int)px_x;
+    int iy = (int)px_y;
 
-    int tab_bar_h = workspace_tab_bar_height(ctx->ws, ctx->win->display_scale);
-    int tab_idx = workspace_tab_at_pixel(ctx->ws, ctx->win->px_w, tab_bar_h, (int)px_x, (int)px_y);
-    if (tab_idx >= 0) {
-        if (ev->button == SDL_BUTTON_LEFT) {
-            TermPane *old_pane = ctx->pane;
-            workspace_select_tab(ctx->ws, tab_idx);
-            TermPane *new_pane = workspace_active_pane(ctx->ws);
-            if (old_pane != new_pane) {
-                if (old_pane && old_pane->term && terminal_focus_events(old_pane->term)) {
-                    send_bytes_to_pane(old_pane, ctx->needs_redraw, (const uint8_t *)"\x1b[O", 3, false);
-                }
-                ctx->pane = new_pane;
-                if (new_pane && new_pane->term && terminal_focus_events(new_pane->term)) {
-                    send_bytes_to_pane(new_pane, ctx->needs_redraw, (const uint8_t *)"\x1b[I", 3, false);
-                }
+    /* 1. Active context menu intercepts all clicks */
+    if (ctx->ctx_menu.open) {
+        int hit_item = context_menu_hit_test(&ctx->ctx_menu, ix, iy);
+        uint64_t target_id = ctx->ctx_menu.target_pane_id;
+        input_dismiss_context_menu(ctx);
+        if (ev->button == SDL_BUTTON_LEFT && hit_item >= 0) {
+            TermPane *target = workspace_find_pane_by_id(ctx->ws, target_id);
+            if (target && target != ctx->pane) {
+                workspace_focus_pane(ctx->ws, target);
+                ctx->pane = target;
             }
-            if (ctx->needs_redraw) *ctx->needs_redraw = true;
-            return true;
+            ctx->pending_action = menu_index_to_action(hit_item);
+            return target != NULL;
         }
         return false;
     }
 
-    TermPane *hit = workspace_pane_at_pixel(ctx->ws, (int)px_x, (int)px_y);
+    float scale = ctx->win->display_scale > 0.0f ? ctx->win->display_scale : 1.0f;
+
+    /* 2. Tab bar interactions ('+', 'x', middle-click close, drag-to-reorder) */
+    int tab_bar_h = workspace_tab_bar_height(ctx->ws, ctx->cfg, scale);
+    if (tab_bar_h > 0 && iy >= 0 && iy < tab_bar_h) {
+        TermTabBarLayout lay;
+        workspace_tab_bar_layout(ctx->ws, ctx->win->px_w, tab_bar_h, scale, &lay);
+
+        if (ev->button == SDL_BUTTON_LEFT && pt_in_rect(lay.plus_rect, ix, iy)) {
+            ctx->pending_action = (TermAction){ TERM_ACTION_NEW_TAB, 0 };
+            return false;
+        }
+
+        int tab_idx = -1;
+        for (int i = 0; i < lay.tab_count; i++) {
+            if (pt_in_rect(lay.tab_rects[i], ix, iy)) {
+                tab_idx = i;
+                break;
+            }
+        }
+        if (tab_idx >= 0) {
+            if (ev->button == SDL_BUTTON_MIDDLE ||
+                (ev->button == SDL_BUTTON_LEFT && pt_in_rect(lay.close_rects[tab_idx], ix, iy))) {
+                ctx->pending_action = (TermAction){ TERM_ACTION_CLOSE_TAB, tab_idx };
+                return false;
+            }
+            if (ev->button == SDL_BUTTON_LEFT) {
+                TermPane *old_pane = ctx->pane;
+                workspace_select_tab(ctx->ws, tab_idx);
+                ctx->dragging_tab_idx = tab_idx;
+                ctx->drag_tab_start_x = px_x;
+                ctx->tab_drag_active = false;
+                TermPane *new_pane = workspace_active_pane(ctx->ws);
+                if (old_pane != new_pane) {
+                    if (old_pane && old_pane->term && terminal_focus_events(old_pane->term)) {
+                        send_bytes_to_pane(old_pane, ctx->needs_redraw, (const uint8_t *)"\x1b[O", 3, false);
+                    }
+                    ctx->pane = new_pane;
+                    if (new_pane && new_pane->term && terminal_focus_events(new_pane->term)) {
+                        send_bytes_to_pane(new_pane, ctx->needs_redraw, (const uint8_t *)"\x1b[I", 3, false);
+                    }
+                }
+                if (ctx->needs_redraw) *ctx->needs_redraw = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* 3. Split divider drag-resize start */
+    if (ev->button == SDL_BUTTON_LEFT) {
+        TermLayoutNode *div_node = NULL;
+        bool is_vert = false;
+        if (layout_hit_divider(workspace_active_tab(ctx->ws), ix, iy, &div_node, &is_vert)) {
+            ctx->drag_divider = div_node;
+            ctx->drag_divider_vertical = is_vert;
+            window_set_cursor_kind(ctx->win,
+                                   is_vert ? TERM_CURSOR_KIND_EW_RESIZE : TERM_CURSOR_KIND_NS_RESIZE);
+            return false;
+        }
+    }
+
+    /* 4. Pane focus */
+    TermPane *hit = workspace_pane_at_pixel(ctx->ws, ix, iy);
     bool focus_changed = false;
     if (hit && hit != ctx->pane) {
         if (ctx->pane && ctx->pane->term && terminal_focus_events(ctx->pane->term)) {
@@ -759,6 +1096,14 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
     }
 
     TermMouseMode mode = terminal_mouse_mode(pane->term);
+
+    /* Right-click opens context menu when mouse reporting is off, scrollback > 0, or Shift held */
+    if (ev->button == SDL_BUTTON_RIGHT &&
+        (mode == TERM_MOUSE_NONE || shift || pane->scrollback_offset > 0)) {
+        open_context_menu(ctx, hit ? hit->id : pane->id, ix, iy);
+        return focus_changed;
+    }
+
     if (mode != TERM_MOUSE_NONE && !shift && pane->scrollback_offset == 0) {
         int btn = sdl_btn_to_term(ev->button);
         if (btn >= 0) {
@@ -790,6 +1135,82 @@ bool input_handle_mouse_button_down(TermInputCtx *ctx, const SDL_MouseButtonEven
 void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev)
 {
     if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) return;
+
+    float px_x = 0.0f, px_y = 0.0f;
+    window_log_to_px(ctx->win, ev->x, ev->y, &px_x, &px_y);
+    int ix = (int)px_x;
+    int iy = (int)px_y;
+
+    /* 1. Context menu hover */
+    if (ctx->ctx_menu.open) {
+        int h = context_menu_hit_test(&ctx->ctx_menu, ix, iy);
+        if (h != ctx->ctx_menu.hover_idx) {
+            ctx->ctx_menu.hover_idx = h;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        return;
+    }
+
+    /* 2. Tab drag-to-reorder */
+    if (ctx->dragging_tab_idx >= 0) {
+        float scale = ctx->win->display_scale > 0.0f ? ctx->win->display_scale : 1.0f;
+        if (!ctx->tab_drag_active && fabsf(px_x - ctx->drag_tab_start_x) >= 6.0f * scale) {
+            ctx->tab_drag_active = true;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        if (ctx->tab_drag_active) {
+            int tab_bar_h = workspace_tab_bar_height(ctx->ws, ctx->cfg, scale);
+            TermTabBarLayout lay;
+            workspace_tab_bar_layout(ctx->ws, ctx->win->px_w, tab_bar_h, scale, &lay);
+            int target = -1;
+            for (int i = 0; i < lay.tab_count; i++) {
+                SDL_Rect r = lay.tab_rects[i];
+                if (ix >= r.x && ix < r.x + r.w) {
+                    target = i;
+                    break;
+                }
+            }
+            if (target < 0 && lay.tab_count > 0) {
+                if (ix < lay.tab_rects[0].x) target = 0;
+                else if (ix >= lay.tab_rects[lay.tab_count - 1].x + lay.tab_rects[lay.tab_count - 1].w) {
+                    target = lay.tab_count - 1;
+                }
+            }
+            if (target >= 0 && target != ctx->dragging_tab_idx) {
+                if (workspace_move_tab(ctx->ws, ctx->dragging_tab_idx, target)) {
+                    ctx->dragging_tab_idx = target;
+                    if (ctx->needs_redraw) *ctx->needs_redraw = true;
+                }
+            }
+        }
+        return;
+    }
+
+    /* 3. Split divider live drag resize */
+    if (ctx->drag_divider) {
+        TermLayoutNode *node = ctx->drag_divider;
+        float ratio = node->ratio;
+        if (ctx->drag_divider_vertical) {
+            int usable = node->rect.w - node->gap_px;
+            if (usable > 1) {
+                ratio = (px_x - (float)node->rect.x - (float)node->gap_px * 0.5f) / (float)usable;
+            }
+        } else {
+            int usable = node->rect.h - node->gap_px;
+            if (usable > 1) {
+                ratio = (px_y - (float)node->rect.y - (float)node->gap_px * 0.5f) / (float)usable;
+            }
+        }
+        if (ratio < 0.15f) ratio = 0.15f;
+        if (ratio > 0.85f) ratio = 0.85f;
+        if (fabsf(ratio - node->ratio) > 0.001f) {
+            node->ratio = ratio;
+            ctx->layout_dirty = true;
+            if (ctx->needs_redraw) *ctx->needs_redraw = true;
+        }
+        return;
+    }
+
     TermPane *pane = ctx->pane;
     if (!pane || !pane->term) return;
 
@@ -814,7 +1235,7 @@ void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev
         return;
     }
 
-    update_hover_hyperlink(ctx, ev->x, ev->y);
+    update_hover_state(ctx, ev->x, ev->y);
 
     if (!shift && pane->scrollback_offset == 0 &&
         (mode == TERM_MOUSE_ANY || (mode == TERM_MOUSE_BUTTON && ctx->mouse_drag_pane == pane))) {
@@ -833,6 +1254,21 @@ void input_handle_mouse_motion(TermInputCtx *ctx, const SDL_MouseMotionEvent *ev
 void input_handle_mouse_button_up(TermInputCtx *ctx, const SDL_MouseButtonEvent *ev)
 {
     if (!ctx || !ev) return;
+
+    if (ctx->dragging_tab_idx >= 0 && ev->button == SDL_BUTTON_LEFT) {
+        bool was_drag = ctx->tab_drag_active;
+        ctx->dragging_tab_idx = -1;
+        ctx->tab_drag_active = false;
+        if (was_drag && ctx->needs_redraw) *ctx->needs_redraw = true;
+        return;
+    }
+
+    if (ctx->drag_divider && ev->button == SDL_BUTTON_LEFT) {
+        ctx->drag_divider = NULL;
+        ctx->drag_divider_vertical = false;
+        update_hover_state(ctx, ev->x, ev->y);
+        return;
+    }
 
     SDL_Keymod mod = SDL_GetModState();
     if (ctx->mouse_drag_pane) {
@@ -862,6 +1298,10 @@ void input_handle_mouse_button_up(TermInputCtx *ctx, const SDL_MouseButtonEvent 
 void input_handle_mouse_wheel(TermInputCtx *ctx, const SDL_MouseWheelEvent *ev)
 {
     if (!ctx || !ctx->ws || !ctx->win || !ctx->font || !ev) return;
+    if (ctx->ctx_menu.open) {
+        input_dismiss_context_menu(ctx);
+        return;
+    }
 
     float px_x = 0.0f, px_y = 0.0f;
     window_log_to_px(ctx->win, ev->mouse_x, ev->mouse_y, &px_x, &px_y);

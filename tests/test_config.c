@@ -64,6 +64,11 @@ static void test_defaults(void)
     CHECK(cfg.shell_integration == true);
     CHECK(cfg.confirm_close_running == true);
     CHECK(cfg.bold_is_bright == false);
+    CHECK(cfg.bell_visual == true);
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
+    CHECK(cfg.window_width == TERM_CFG_DEFAULT_WINDOW_WIDTH);
+    CHECK(cfg.window_height == TERM_CFG_DEFAULT_WINDOW_HEIGHT);
+    CHECK(cfg.keybind_count == 0);
     CHECK(float_near(cfg.opacity, 1.0f));
     CHECK(cfg.shell[0] == '\0');
     CHECK(strcmp(cfg.theme, "charcoal") == 0);
@@ -79,10 +84,11 @@ static void test_themes(void)
 {
     const char *names[] = {
         "charcoal", "dracula", "gruvbox", "tokyo-night", "light",
-        "catppuccin-mocha", "nord", "one-dark", "solarized-dark", "rose-pine"
+        "catppuccin-mocha", "nord", "one-dark", "solarized-dark", "rose-pine",
+        "kanagawa", "everforest", "ayu-dark", "monokai-pro", "github-dark"
     };
     const size_t n_themes = sizeof(names) / sizeof(names[0]);
-    uint32_t bgs[10];
+    uint32_t bgs[15];
 
     TerminalAppConfig cfg;
     config_init_defaults(&cfg);
@@ -128,12 +134,45 @@ static void test_themes(void)
     CHECK(strcmp(cfg.theme, "rose-pine") == 0);
     CHECK(cfg.bg == 0x191724u);
 
-    /* Ensure all 10 themes have distinct background colors */
+    CHECK(config_apply_theme(&cfg, "Kanagawa"));
+    CHECK(strcmp(cfg.theme, "kanagawa") == 0);
+    CHECK(cfg.bg == 0x1F1F28u);
+
+    CHECK(config_apply_theme(&cfg, "Everforest"));
+    CHECK(strcmp(cfg.theme, "everforest") == 0);
+    CHECK(cfg.bg == 0x2D353Bu);
+
+    CHECK(config_apply_theme(&cfg, "Ayu-Dark"));
+    CHECK(strcmp(cfg.theme, "ayu-dark") == 0);
+    CHECK(cfg.bg == 0x0B0E14u);
+
+    CHECK(config_apply_theme(&cfg, "Monokai-Pro"));
+    CHECK(strcmp(cfg.theme, "monokai-pro") == 0);
+    CHECK(cfg.bg == 0x2D2A2Eu);
+
+    CHECK(config_apply_theme(&cfg, "GitHub-Dark"));
+    CHECK(strcmp(cfg.theme, "github-dark") == 0);
+    CHECK(cfg.bg == 0x0D1117u);
+
+    /* Ensure all 15 themes have distinct background colors */
     for (size_t i = 0; i < n_themes; i++) {
         for (size_t j = i + 1; j < n_themes; j++) {
             CHECK(bgs[i] != bgs[j]);
         }
     }
+
+    /* config_next_theme_name cycles through all 15 presets and wraps cleanly */
+    const char *cur = names[0];
+    for (size_t i = 0; i < n_themes; i++) {
+        cur = config_next_theme_name(cur);
+        CHECK(cur != NULL);
+        CHECK(strcmp(cur, names[(i + 1) % n_themes]) == 0);
+    }
+    CHECK(strcmp(config_next_theme_name("DRACULA"), "gruvbox") == 0);
+    CHECK(strcmp(config_next_theme_name("github-dark"), "charcoal") == 0);
+    CHECK(strcmp(config_next_theme_name(NULL), "charcoal") == 0);
+    CHECK(strcmp(config_next_theme_name(""), "charcoal") == 0);
+    CHECK(strcmp(config_next_theme_name("nonexistent"), "charcoal") == 0);
 
     /* Unknown/invalid themes fail and leave cfg unchanged */
     TerminalAppConfig before = cfg;
@@ -323,6 +362,167 @@ static void test_booleans_strings_and_clamping(void)
     CHECK(float_near(cfg.font_size, 18.5f));
     CHECK(cfg.scrollback_lines == 4200);
     CHECK(cfg.padding_x == 64);
+
+    /* v0.5.0 options: bell_visual, tab_bar_style, window_width, window_height */
+    CHECK(config_parse_string(&cfg,
+        "bell_visual = false\n"
+        "tab_bar_style = always\n"
+        "window_width = 1280\n"
+        "window_height = 720\n"));
+    CHECK(cfg.bell_visual == false);
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_ALWAYS);
+    CHECK(cfg.window_width == 1280);
+    CHECK(cfg.window_height == 720);
+
+    CHECK(config_parse_string(&cfg,
+        "bell_visual = yes\n"
+        "tab_bar_style = NEVER\n"));
+    CHECK(cfg.bell_visual == true);
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_NEVER);
+
+    CHECK(config_parse_string(&cfg, "tab_bar_style = auto\n"));
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
+    CHECK(config_parse_string(&cfg, "tab_bar_style = 9\n"));
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_NEVER);
+    CHECK(config_parse_string(&cfg, "tab_bar_style = -2\n"));
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
+    CHECK(config_parse_string(&cfg, "tab_bar_style = sometimes\n"));
+    CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
+
+    CHECK(config_parse_string(&cfg,
+        "window_width = 100\n"
+        "window_height = 50\n"));
+    CHECK(cfg.window_width == 320);
+    CHECK(cfg.window_height == 200);
+
+    CHECK(config_parse_string(&cfg,
+        "window_width = 9999\n"
+        "window_height = 9999\n"));
+    CHECK(cfg.window_width == 3840);
+    CHECK(cfg.window_height == 2160);
+
+    CHECK(config_parse_string(&cfg,
+        "window_width = 1024\n"
+        "window_height = 640\n"
+        "window_width = bad\n"
+        "window_height = 12.5\n"));
+    CHECK(cfg.window_width == 1024);
+    CHECK(cfg.window_height == 640);
+}
+
+static void test_keybinds(void)
+{
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    const char *ini =
+        "[keybinds]\n"
+        "keybind = ctrl+shift+t=new_tab # open tab\n"
+        "keybind = CTRL+ALT+T=cycle_theme\n"
+        "keybind = super+d=split_right\n"
+        "keybind = option+left=focus_left\n"
+        "keybind = ctrl+==zoom_in\n"
+        "keybind = ctrl++=zoom_in\n"
+        "keybind = ctrl+minus=zoom_out\n"
+        "keybind = ctrl+0=zoom_reset\n"
+        "keybind = f12=toggle_inspector\n"
+        "keybind = ctrl+shift+esc=reset_terminal\n"
+        "keybind = ctrl+shift+return=clear_scrollback\n"
+        "keybind = ctrl+shift+pgup=prompt_prev\n"
+        "keybind = ctrl+shift+pgdn=prompt_next\n"
+        "keybind = \"ctrl+shift+k=search\"\n"
+        /* Later override & noop unbind */
+        "keybind = ctrl+shift+t=split_down\n"
+        "keybind = ctrl+shift+w=noop\n"
+        /* Malformed entries must be rejected cleanly */
+        "keybind = \n"
+        "keybind = no_equals_sign\n"
+        "keybind = =new_tab\n"
+        "keybind = ctrl+shift+x=\n"
+        "keybind = ctrl+shift+x=not_an_action\n"
+        "keybind = bogusmod+x=new_tab\n"
+        "keybind = ctrl+shift=new_tab\n"
+        "keybind = +x=new_tab\n"
+        "keybind = ctrl++x=new_tab\n"
+        "keybind = x+ctrl=new_tab\n"
+        "keybind = ctrl+thiskeynameiswaytoolongtofitin24bytes=new_tab\n";
+
+    CHECK(config_parse_string(&cfg, ini));
+    CHECK(cfg.keybind_count == 16);
+
+    bool matched = false;
+    TermKeybindAction act;
+
+    /* Later rule overrides earlier ctrl+shift+t=new_tab -> split_down */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "T", &matched);
+    CHECK(matched && act == TERM_KB_SPLIT_DOWN);
+
+    /* Explicit noop unbinds ctrl+shift+w with matched=true */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "w", &matched);
+    CHECK(matched && act == TERM_KB_NOOP);
+
+    /* Unbound combo returns TERM_KB_NONE with matched=false */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "q", &matched);
+    CHECK(!matched && act == TERM_KB_NONE);
+
+    /* Modifier mismatch does not match */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL, "t", &matched);
+    CHECK(!matched && act == TERM_KB_NONE);
+
+    /* Other parsed bindings and alias normalization */
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_ALT, "t", &matched);
+    CHECK(matched && act == TERM_KB_CYCLE_THEME);
+
+    act = config_match_keybind(&cfg, TERM_MOD_SUPER, "d", &matched);
+    CHECK(matched && act == TERM_KB_SPLIT_RIGHT);
+
+    act = config_match_keybind(&cfg, TERM_MOD_ALT, "arrow_left", &matched);
+    CHECK(matched && act == TERM_KB_FOCUS_LEFT);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL, "equal", &matched);
+    CHECK(matched && act == TERM_KB_ZOOM_IN);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL, "plus", &matched);
+    CHECK(matched && act == TERM_KB_ZOOM_IN);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL, "-", &matched);
+    CHECK(matched && act == TERM_KB_ZOOM_OUT);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL, "0", &matched);
+    CHECK(matched && act == TERM_KB_ZOOM_RESET);
+
+    act = config_match_keybind(&cfg, 0, "F12", &matched);
+    CHECK(matched && act == TERM_KB_TOGGLE_INSPECTOR);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "escape", &matched);
+    CHECK(matched && act == TERM_KB_RESET_TERMINAL);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "enter", &matched);
+    CHECK(matched && act == TERM_KB_CLEAR_SCROLLBACK);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "pageup", &matched);
+    CHECK(matched && act == TERM_KB_PROMPT_PREV);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "pagedown", &matched);
+    CHECK(matched && act == TERM_KB_PROMPT_NEXT);
+
+    act = config_match_keybind(&cfg, TERM_MOD_CTRL | TERM_MOD_SHIFT, "k", &matched);
+    CHECK(matched && act == TERM_KB_SEARCH);
+
+    /* NULL/empty safety */
+    matched = true;
+    CHECK(config_match_keybind(NULL, 0, "t", &matched) == TERM_KB_NONE && !matched);
+    matched = true;
+    CHECK(config_match_keybind(&cfg, 0, NULL, &matched) == TERM_KB_NONE && !matched);
+    matched = true;
+    CHECK(config_match_keybind(&cfg, 0, "", &matched) == TERM_KB_NONE && !matched);
+
+    /* Overflow cap at TERM_CFG_MAX_KEYBINDS (64) */
+    config_init_defaults(&cfg);
+    for (int i = 0; i < TERM_CFG_MAX_KEYBINDS + 10; i++) {
+        CHECK(config_parse_string(&cfg, "keybind = ctrl+a=new_tab\n"));
+    }
+    CHECK(cfg.keybind_count == TERM_CFG_MAX_KEYBINDS);
 }
 
 static void test_comments_whitespace_and_malformed(void)
@@ -485,6 +685,7 @@ int main(void)
     test_themes();
     test_theme_and_hex_overrides();
     test_booleans_strings_and_clamping();
+    test_keybinds();
     test_comments_whitespace_and_malformed();
     test_file_and_xdg_resolution();
     printf("test_config: all tests passed\n");

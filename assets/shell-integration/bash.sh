@@ -1,6 +1,6 @@
-# Shell integration for terminal (v0.4.0)
+# Shell integration for terminal (v0.5.0)
 # Emits OSC 133 semantic prompt marks (A/B/C/D) and OSC 7 working directory.
-# Source from ~/.bashrc:
+# Automatically loaded via bash-init.sh, or manually source from ~/.bashrc:
 #   source /usr/share/terminal/shell-integration/bash.sh
 
 # Guard against double-sourcing and non-interactive shells.
@@ -70,8 +70,8 @@ __terminal_si_prompt_command() {
 
     # Re-append OSC 133;B if user/theme replaced PS1.
     local mark_b='\[\e]133;B\e\\\]'
-    if [[ "$PS1" != *"133;B"* ]]; then
-        PS1="${PS1}${mark_b}"
+    if [[ "${PS1:-}" != *"133;B"* ]]; then
+        PS1="${PS1:-}${mark_b}"
     fi
 
     __terminal_si_in_prompt=0
@@ -94,7 +94,7 @@ __terminal_si_capture_debug_trap() {
 # DEBUG trap: fires right before each user command executes (emits OSC 133;C).
 __terminal_si_debug_trap() {
     # Skip internal prompt hooks and chained commands after C already fired.
-    if ((__terminal_si_in_prompt)); then
+    if ((${__terminal_si_in_prompt:-0})); then
         return 0
     fi
     case "${BASH_COMMAND:-}" in
@@ -102,11 +102,11 @@ __terminal_si_debug_trap() {
             return 0
             ;;
     esac
-    if [[ "$__terminal_si_executing" == "0" ]]; then
+    if [[ "${__terminal_si_executing:-0}" == "0" ]]; then
         __terminal_si_executing=1
         printf '\033]133;C\033\\'
     fi
-    if [[ -n "$__terminal_si_prev_debug_trap" ]]; then
+    if [[ -n "${__terminal_si_prev_debug_trap:-}" ]]; then
         eval "$__terminal_si_prev_debug_trap"
     fi
 }

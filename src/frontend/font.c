@@ -165,6 +165,7 @@ static void clear_glyph_table(TermFont *font)
     font->atlas_cursor_x = TERM_ATLAS_PAD;
     font->atlas_cursor_y = TERM_ATLAS_PAD;
     font->atlas_shelf_h = 0;
+    font->atlas_used_px = 0;
 }
 
 void font_reset_atlas(TermFont *font)
@@ -786,6 +787,7 @@ const TermGlyphEntry *font_get_glyph(TermFont *font,
         e->tex_w = gw;
         e->tex_h = gh;
         e->empty = false;
+        font->atlas_used_px += (size_t)gw * (size_t)gh;
     } else {
         e->empty = true;
     }

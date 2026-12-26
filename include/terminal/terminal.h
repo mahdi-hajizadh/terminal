@@ -78,6 +78,7 @@ typedef enum {
 
 #define TERM_DEFAULT_SCROLLBACK 10000
 #define TERM_MAX_TITLE_BYTES    512
+#define TERM_MAX_CWD_BYTES      4096
 
 /* color: top byte = 0 default, 1 palette index, 2 RGB */
 typedef struct {
@@ -116,6 +117,7 @@ typedef struct {
     bool mouse_sgr;        /* ?1006 SGR extended mouse encoding */
     bool focus_events;     /* ?1004 focus in/out reporting */
     bool sync_output;      /* ?2026 synchronized output (BSU/ESU) */
+    bool reverse_video;    /* ?5 DECSCNM reverse video */
     uint32_t kitty_kbd_flags; /* active Kitty keyboard protocol flags */
     bool command_running;  /* OSC 133 command execution state */
     int last_exit_code;    /* OSC 133;D exit status */
@@ -175,9 +177,12 @@ bool terminal_sync_output(const Terminal *t);
 TermMouseMode terminal_mouse_mode(const Terminal *t);
 bool terminal_mouse_sgr(const Terminal *t);
 bool terminal_focus_events(const Terminal *t);
+bool terminal_reverse_video(const Terminal *t);
 TermCursorStyle terminal_cursor_style(const Terminal *t);
 uint32_t terminal_kitty_kbd_flags(const Terminal *t);
 const char *terminal_hyperlink_uri(const Terminal *t, uint16_t id);
+const char *terminal_cwd(const Terminal *t);
+uint64_t terminal_bell_count(const Terminal *t);
 bool terminal_command_running(const Terminal *t);
 int terminal_last_exit_code(const Terminal *t);
 int terminal_find_prompt_row(const Terminal *t, int from_abs_row, int dir);
@@ -185,6 +190,9 @@ void terminal_set_default_colors(Terminal *t,
                                  uint32_t fg_rgb,
                                  uint32_t bg_rgb,
                                  uint32_t cursor_rgb);
+void terminal_set_palette_color(Terminal *t, int index, uint32_t rgb);
+void terminal_clear_scrollback(Terminal *t);
+void terminal_reset(Terminal *t);
 const TerminalGraphics *terminal_graphics(const Terminal *t);
 
 /* Scrollback + live screen search (case-sensitive or ASCII/basic case-insensitive).

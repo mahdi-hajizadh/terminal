@@ -37,6 +37,12 @@ typedef struct {
     int      cols;
     int      rows;
     int32_t  z_index;
+    /* Optional source sub-rectangle in image pixels (0 src_w/src_h means full
+     * remaining image width/height from src_x/src_y, or full image if 0). */
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_w;
+    uint32_t src_h;
 } TerminalGfxPlacement;
 
 typedef struct TerminalGraphics TerminalGraphics;
@@ -73,6 +79,8 @@ void gfx_on_scrollback_prune(TerminalGraphics *g, int min_abs_row);
 /* Remove all placements (leaving uploaded images intact unless freed by reset). */
 void gfx_delete_all(TerminalGraphics *g);
 
+size_t gfx_image_count(const TerminalGraphics *g);
+size_t gfx_memory_bytes(const TerminalGraphics *g);
 size_t gfx_placement_count(const TerminalGraphics *g);
 const TerminalGfxPlacement *gfx_placement_at(const TerminalGraphics *g, size_t index);
 const TerminalGfxImage *gfx_find_image(const TerminalGraphics *g, uint32_t image_id);

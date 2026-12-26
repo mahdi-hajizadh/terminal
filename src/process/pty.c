@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -19,6 +20,7 @@ void terminal_child_exec(const char *slave_name,
                          const char *exec_path,
                          char *const argv[],
                          char *const envp[],
+                         const char *working_dir,
                          const char *home_dir,
                          int err_fd);
 
@@ -62,9 +64,53 @@ static bool has_env_key(const char *entry, const char *key, size_t key_len)
     return strncmp(entry, key, key_len) == 0 && entry[key_len] == '=';
 }
 
+static bool is_readable_regular_file(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    return access(path, R_OK) == 0;
+}
+
+static char *join_path(const char *dir, const char *rel)
+{
+    size_t dlen = strlen(dir);
+    size_t rlen = strlen(rel);
+    bool need_slash = (dlen > 0 && dir[dlen - 1] != '/');
+    size_t total = dlen + (need_slash ? 1u : 0u) + rlen + 1u;
+    char *out = malloc(total);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (need_slash) {
+        out[pos++] = '/';
+    }
+    memcpy(out + pos, rel, rlen + 1u);
+    return out;
+}
+
+static char *make_env_entry(const char *key, const char *val)
+{
+    size_t klen = strlen(key);
+    size_t vlen = strlen(val);
+    char *out = malloc(klen + 1u + vlen + 1u);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, key, klen);
+    out[klen] = '=';
+    memcpy(out + klen + 1u, val, vlen + 1u);
+    return out;
+}
+
 /* Clone environ, preserving locale and all other vars, overriding TERM and
- * COLORTERM. Returns NULL on allocation failure. */
-static char **build_envp(void)
+ * COLORTERM. When zsh_zdotdir is non-NULL, also overrides ZDOTDIR and saves
+ * the prior ZDOTDIR (if orig_zdotdir is non-NULL) in TERMINAL_ORIG_ZDOTDIR.
+ * Returns NULL on allocation failure. */
+static char **build_envp(const char *zsh_zdotdir, const char *orig_zdotdir)
 {
     size_t count = 0;
     if (environ != NULL) {
@@ -73,7 +119,8 @@ static char **build_envp(void)
         }
     }
 
-    char **envp = calloc(count + 3, sizeof(char *));
+    /* Extra slots: TERM, COLORTERM, ZDOTDIR, TERMINAL_ORIG_ZDOTDIR, NULL. */
+    char **envp = calloc(count + 5, sizeof(char *));
     if (envp == NULL) {
         return NULL;
     }
@@ -96,6 +143,10 @@ static char **build_envp(void)
             }
             envp[out] = strdup("COLORTERM=truecolor");
             saw_colorterm = true;
+        } else if (zsh_zdotdir != NULL &&
+                   (has_env_key(e, "ZDOTDIR", 7) ||
+                    has_env_key(e, "TERMINAL_ORIG_ZDOTDIR", 21))) {
+            continue;
         } else {
             envp[out] = strdup(e);
         }
@@ -116,6 +167,23 @@ static char **build_envp(void)
     }
     if (!saw_colorterm) {
         envp[out] = strdup("COLORTERM=truecolor");
+        if (envp[out] == NULL) {
+            free_envp(envp);
+            return NULL;
+        }
+        out++;
+    }
+
+    if (zsh_zdotdir != NULL) {
+        if (orig_zdotdir != NULL) {
+            envp[out] = make_env_entry("TERMINAL_ORIG_ZDOTDIR", orig_zdotdir);
+            if (envp[out] == NULL) {
+                free_envp(envp);
+                return NULL;
+            }
+            out++;
+        }
+        envp[out] = make_env_entry("ZDOTDIR", zsh_zdotdir);
         if (envp[out] == NULL) {
             free_envp(envp);
             return NULL;
@@ -174,19 +242,68 @@ static void sleep_ms(int ms)
     }
 }
 
-TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno)
+static TerminalPty *pty_spawn_internal(int cols,
+                                       int rows,
+                                       const char *shell_path,
+                                       bool fallback_to_env_shell,
+                                       const char *working_dir,
+                                       bool shell_integration,
+                                       const char *integration_dir,
+                                       int *out_errno)
 {
-    const char *exec_path = (shell_path != NULL && shell_path[0] != '\0')
-                                ? shell_path
-                                : "/bin/bash";
+    const char *exec_path = "/bin/bash";
+    if (shell_path != NULL && shell_path[0] != '\0') {
+        exec_path = shell_path;
+    } else if (fallback_to_env_shell) {
+        const char *env_shell = getenv("SHELL");
+        if (env_shell != NULL && env_shell[0] != '\0' &&
+            access(env_shell, X_OK) == 0) {
+            exec_path = env_shell;
+        }
+    }
+
     const char *home_dir = getenv("HOME");
+    const char *orig_zdotdir = getenv("ZDOTDIR");
 
     int master_fd = -1;
     int slave_setup_fd = -1;
     int err_pipe[2] = {-1, -1};
     char **envp = NULL;
+    char *resolved_int_dir = NULL;
+    char *bash_rcfile = NULL;
+    char *zsh_zdotdir = NULL;
+    char *zsh_zshrc = NULL;
     TerminalPty *pty = NULL;
     int saved_errno = 0;
+
+    /* Prepare shell integration paths/env strictly in parent BEFORE fork(). */
+    const char *shell_base = path_basename(exec_path);
+    if (shell_integration && integration_dir != NULL && integration_dir[0] != '\0') {
+        resolved_int_dir = realpath(integration_dir, NULL);
+        if (resolved_int_dir != NULL) {
+            if (strcmp(shell_base, "bash") == 0) {
+                char *candidate = join_path(resolved_int_dir, "bash-init.sh");
+                if (candidate != NULL && is_readable_regular_file(candidate)) {
+                    bash_rcfile = candidate;
+                } else {
+                    free(candidate);
+                }
+            } else if (strcmp(shell_base, "zsh") == 0) {
+                char *cand_dir = join_path(resolved_int_dir, "zsh");
+                char *cand_rc = (cand_dir != NULL)
+                                    ? join_path(cand_dir, ".zshrc")
+                                    : NULL;
+                if (cand_dir != NULL && cand_rc != NULL &&
+                    is_readable_regular_file(cand_rc)) {
+                    zsh_zdotdir = cand_dir;
+                    zsh_zshrc = cand_rc;
+                } else {
+                    free(cand_dir);
+                    free(cand_rc);
+                }
+            }
+        }
+    }
 
     master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master_fd < 0) {
@@ -231,7 +348,7 @@ TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errn
         }
     }
 
-    envp = build_envp();
+    envp = build_envp(zsh_zdotdir, orig_zdotdir);
     if (envp == NULL) {
         saved_errno = errno ? errno : ENOMEM;
         goto fail;
@@ -248,10 +365,10 @@ TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errn
         goto fail;
     }
 
-    const char *argv0 = (shell_path != NULL && shell_path[0] != '\0')
-                            ? path_basename(exec_path)
-                            : "bash";
-    char *const argv[] = {(char *)argv0, NULL};
+    const char *argv0 = path_basename(exec_path);
+    char *const bash_argv[] = {(char *)argv0, (char *)"--rcfile", bash_rcfile, NULL};
+    char *const plain_argv[] = {(char *)argv0, NULL};
+    char *const *argv = (bash_rcfile != NULL) ? bash_argv : plain_argv;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -261,8 +378,8 @@ TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errn
 
     if (pid == 0) {
         /* Child: strictly async-signal-safe path; does not return. */
-        terminal_child_exec(slave_name, exec_path, argv, envp, home_dir,
-                            err_pipe[1]);
+        terminal_child_exec(slave_name, exec_path, argv, envp, working_dir,
+                            home_dir, err_pipe[1]);
     }
 
     /* Parent */
@@ -281,6 +398,14 @@ TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errn
 
     free_envp(envp);
     envp = NULL;
+    free(resolved_int_dir);
+    resolved_int_dir = NULL;
+    free(bash_rcfile);
+    bash_rcfile = NULL;
+    free(zsh_zdotdir);
+    zsh_zdotdir = NULL;
+    free(zsh_zshrc);
+    zsh_zshrc = NULL;
 
     if (pipe_rc < 0) {
         saved_errno = read_err;
@@ -315,12 +440,82 @@ fail:
         (void)close(master_fd);
     }
     free_envp(envp);
+    free(resolved_int_dir);
+    free(bash_rcfile);
+    free(zsh_zdotdir);
+    free(zsh_zshrc);
     free(pty);
     if (out_errno != NULL) {
         *out_errno = saved_errno;
     }
     errno = saved_errno;
     return NULL;
+}
+
+TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno)
+{
+    return pty_spawn_internal(cols, rows, shell_path, false, NULL, false, NULL,
+                              out_errno);
+}
+
+TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno)
+{
+    if (opts == NULL) {
+        if (out_errno != NULL) {
+            *out_errno = EINVAL;
+        }
+        errno = EINVAL;
+        return NULL;
+    }
+    return pty_spawn_internal(opts->cols, opts->rows, opts->shell_path, true,
+                              opts->working_dir, opts->shell_integration,
+                              opts->integration_dir, out_errno);
+}
+
+bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap)
+{
+    if (pty == NULL || out_buf == NULL || out_cap == 0) {
+        return false;
+    }
+    out_buf[0] = '\0';
+    if (pty->exited || pty->child_pid <= 0) {
+        return false;
+    }
+
+    pid_t pids[2];
+    int npids = 0;
+    if (pty->master_fd >= 0) {
+        pid_t fg = tcgetpgrp(pty->master_fd);
+        if (fg > 0) {
+            pids[npids++] = fg;
+        }
+    }
+    if (npids == 0 || pids[0] != pty->child_pid) {
+        pids[npids++] = pty->child_pid;
+    }
+
+    for (int i = 0; i < npids; i++) {
+        char proc_path[64];
+        int pn = snprintf(proc_path, sizeof(proc_path), "/proc/%ld/cwd",
+                          (long)pids[i]);
+        if (pn <= 0 || (size_t)pn >= sizeof(proc_path)) {
+            continue;
+        }
+        ssize_t n = readlink(proc_path, out_buf, out_cap);
+        if (n > 0 && (size_t)n < out_cap) {
+            out_buf[n] = '\0';
+            if (out_buf[0] == '/') {
+                return true;
+            }
+            out_buf[0] = '\0';
+        } else if (n > 0 && (size_t)n == out_cap) {
+            out_buf[0] = '\0';
+            return false;
+        }
+    }
+
+    out_buf[0] = '\0';
+    return false;
 }
 
 int pty_resize(TerminalPty *pty, int cols, int rows)

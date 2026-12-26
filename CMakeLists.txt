@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(terminal VERSION 0.4.0 LANGUAGES C ASM_NASM)
+project(terminal VERSION 0.5.0 LANGUAGES C ASM_NASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -165,7 +165,14 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
     install(FILES assets/io.github.mahdi_hajizadh.Terminal.svg
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps
     )
-    install(FILES assets/shell-integration/bash.sh
+    install(FILES
+        assets/shell-integration/bash.sh
+        assets/shell-integration/bash-init.sh
+        assets/shell-integration/fish.fish
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/terminal/shell-integration
+    )
+    install(FILES
+        assets/shell-integration/zsh/.zshrc
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/terminal/shell-integration/zsh
     )
 endif()

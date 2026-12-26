@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "terminal/config.h"
 #include "terminal/frontend.h"
@@ -24,7 +25,9 @@ typedef struct {
     TermSearchState search;
     TerminalAppConfig cfg;
     char cfg_path[1024];
+    char integration_dir[1024];
     float base_font_size;
+    bool inspector_open;
     uint8_t *drain_buf;
     bool running;
     bool io_wakeup;
@@ -40,6 +43,120 @@ static void wake_ui_cb(void *user)
     SDL_zero(ev);
     ev.type = app->wake_event_type;
     (void)SDL_PushEvent(&ev);
+}
+
+static bool has_integration_scripts(const char *dir)
+{
+    if (!dir || dir[0] == '\0') return false;
+    char probe[1152];
+    int n = snprintf(probe, sizeof(probe), "%s/bash-init.sh", dir);
+    return n > 0 && (size_t)n < sizeof(probe) && access(probe, R_OK) == 0;
+}
+
+static void discover_shell_integration_dir(char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+
+    char cand[1024];
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(cand, sizeof(cand), "%s/terminal/shell-integration", xdg);
+        if (n > 0 && (size_t)n < sizeof(cand) && has_integration_scripts(cand)) {
+            snprintf(out, cap, "%s", cand);
+            return;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int n = snprintf(cand, sizeof(cand), "%s/.local/share/terminal/shell-integration", home);
+        if (n > 0 && (size_t)n < sizeof(cand) && has_integration_scripts(cand)) {
+            snprintf(out, cap, "%s", cand);
+            return;
+        }
+    }
+
+    if (has_integration_scripts("./assets/shell-integration")) {
+        char *rp = realpath("./assets/shell-integration", NULL);
+        if (rp) {
+            snprintf(out, cap, "%s", rp);
+            free(rp);
+        } else {
+            snprintf(out, cap, "%s", "./assets/shell-integration");
+        }
+        return;
+    }
+
+    if (has_integration_scripts("../assets/shell-integration")) {
+        char *rp = realpath("../assets/shell-integration", NULL);
+        if (rp) {
+            snprintf(out, cap, "%s", rp);
+            free(rp);
+        } else {
+            snprintf(out, cap, "%s", "../assets/shell-integration");
+        }
+        return;
+    }
+
+    const char *base = SDL_GetBasePath();
+    if (base && base[0] != '\0') {
+        int n = snprintf(cand, sizeof(cand), "%s../share/terminal/shell-integration", base);
+        if (n > 0 && (size_t)n < sizeof(cand) && has_integration_scripts(cand)) {
+            char *rp = realpath(cand, NULL);
+            if (rp) {
+                snprintf(out, cap, "%s", rp);
+                free(rp);
+            } else {
+                snprintf(out, cap, "%s", cand);
+            }
+            return;
+        }
+    }
+}
+
+static bool pane_current_cwd(const TermPane *pane, char *out, size_t cap)
+{
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!pane) return false;
+
+    if (pane->term) {
+        const char *osc7 = terminal_cwd(pane->term);
+        if (osc7 && osc7[0] == '/') {
+            snprintf(out, cap, "%s", osc7);
+            return true;
+        }
+    }
+    if (pane->pty && pty_child_cwd(pane->pty, out, cap) && out[0] == '/') {
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static void sync_pane_colors(TermPane *pane, const TerminalAppConfig *cfg)
+{
+    if (!pane || !pane->term || !cfg) return;
+    terminal_set_default_colors(pane->term, cfg->fg, cfg->bg, cfg->cursor);
+    for (int i = 0; i < 16; i++) {
+        terminal_set_palette_color(pane->term, i, cfg->palette[i]);
+    }
+}
+
+static TermRenderOverlays make_overlays(const TermApp *app)
+{
+    TermRenderOverlays ov = {
+        .hover_pane_id = app->input.hover_pane_id,
+        .hover_hyperlink_id = app->input.hover_hyperlink_id,
+        .hover_tab_close_idx = app->input.hover_tab_close_idx,
+        .hover_tab_plus = app->input.hover_tab_plus,
+        .tab_drag_active = app->input.tab_drag_active,
+        .dragging_tab_idx = app->input.dragging_tab_idx,
+        .inspector_open = app->inspector_open,
+        .ctx_menu = &app->input.ctx_menu,
+    };
+    return ov;
 }
 
 static void pane_reply_cb(void *user, const uint8_t *data, size_t len)
@@ -62,7 +179,7 @@ static void pane_title_cb(void *user, const char *utf8_title)
     if (workspace_active_pane(&app->ws) == pane) {
         window_set_title(&app->win, pane->title);
     }
-    if (app->ws.tab_count > 1) {
+    if (workspace_tab_bar_height(&app->ws, &app->cfg, app->win.display_scale) > 0) {
         renderer_invalidate(&app->rs);
     }
 }
@@ -94,7 +211,13 @@ static void destroy_pane(TermPane *pane, void *user)
         if (app->input.hover_pane_id == pane->id) {
             app->input.hover_pane_id = 0;
             app->input.hover_hyperlink_id = 0;
-            window_set_pointer_cursor(&app->win, false);
+            window_set_cursor_kind(&app->win, TERM_CURSOR_KIND_DEFAULT);
+        }
+        if (app->input.mouse_drag_pane == pane) {
+            app->input.mouse_drag_pane = NULL;
+        }
+        if (app->input.ctx_menu.open && app->input.ctx_menu.target_pane_id == pane->id) {
+            input_dismiss_context_menu(&app->input);
         }
     }
     if (pane->io) {
@@ -157,12 +280,15 @@ static TermPane *create_pane_from_pty(TermApp *app, TerminalPty *pty, int cols, 
     pane->dirty = true;
     paste_queue_init(&pane->paste);
 
+    int sb_cap = app->cfg.scrollback_lines > 0
+                     ? app->cfg.scrollback_lines
+                     : TERM_DEFAULT_SCROLLBACK;
+    pane->scrollback_cap = sb_cap;
+
     TerminalConfig tcfg = {
         .columns = cols,
         .rows = rows,
-        .scrollback_lines = app->cfg.scrollback_lines > 0
-                                ? app->cfg.scrollback_lines
-                                : TERM_DEFAULT_SCROLLBACK,
+        .scrollback_lines = sb_cap,
         .reply = pane_reply_cb,
         .title = pane_title_cb,
         .clipboard_write = pane_clipboard_write_cb,
@@ -177,6 +303,8 @@ static TermPane *create_pane_from_pty(TermApp *app, TerminalPty *pty, int cols, 
         free(pane);
         return NULL;
     }
+    sync_pane_colors(pane, &app->cfg);
+    pane->last_bell_count = terminal_bell_count(pane->term);
 
     pane->io = io_thread_start(pty_master_fd(pty), wake_ui_cb, app);
     if (!pane->io) {
@@ -189,13 +317,20 @@ static TermPane *create_pane_from_pty(TermApp *app, TerminalPty *pty, int cols, 
     return pane;
 }
 
-static TermPane *spawn_new_pane(TermApp *app, int cols, int rows)
+static TermPane *spawn_new_pane(TermApp *app, int cols, int rows, const char *working_dir)
 {
-    const char *shell = (app->cfg.shell[0] != '\0') ? app->cfg.shell : NULL;
+    TerminalPtySpawnOpts opts = {
+        .cols = cols,
+        .rows = rows,
+        .shell_path = (app->cfg.shell[0] != '\0') ? app->cfg.shell : NULL,
+        .working_dir = (working_dir && working_dir[0] != '\0') ? working_dir : NULL,
+        .shell_integration = app->cfg.shell_integration,
+        .integration_dir = (app->integration_dir[0] != '\0') ? app->integration_dir : NULL,
+    };
     int err = 0;
-    TerminalPty *pty = pty_spawn(cols, rows, shell, &err);
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
     if (!pty) {
-        fprintf(stderr, "terminal: pty_spawn failed (errno=%d)\n", err);
+        fprintf(stderr, "terminal: pty_spawn_ex failed (errno=%d)\n", err);
         return NULL;
     }
     TermPane *pane = create_pane_from_pty(app, pty, cols, rows);
@@ -230,6 +365,7 @@ static void sync_pane_sizes(TermApp *app)
 
 static void handle_resize(TermApp *app)
 {
+    input_reset_layout_refs(&app->input);
     window_update_metrics(&app->win);
     (void)font_set_scale(&app->font, app->win.display_scale);
     sync_pane_sizes(app);
@@ -289,7 +425,7 @@ static void search_run(TermApp *app)
     app->search.match_count = terminal_search(p->term, app->search.query, false,
                                               app->search.matches, app->search.match_cap);
     if (app->search.match_count > 0) {
-        app->search.current_idx = (int)app->search.match_count - 1; /* start from most recent */
+        app->search.current_idx = (int)app->search.match_count - 1;
         search_scroll_to_match(app);
     }
     renderer_invalidate(&app->rs);
@@ -360,6 +496,16 @@ static void jump_prompt(TermApp *app, int dir)
     }
 }
 
+static void sync_all_pane_colors(TermApp *app)
+{
+    TermPane *panes[TERM_MAX_TOTAL_PANES];
+    size_t count = workspace_collect_panes(&app->ws, panes, TERM_MAX_TOTAL_PANES);
+    for (size_t i = 0; i < count; i++) {
+        sync_pane_colors(panes[i], &app->cfg);
+        panes[i]->dirty = true;
+    }
+}
+
 static void handle_action(TermApp *app, TermAction act)
 {
     if (act.kind == TERM_ACTION_NONE) return;
@@ -367,10 +513,13 @@ static void handle_action(TermApp *app, TermAction act)
     switch (act.kind) {
     case TERM_ACTION_NEW_TAB: {
         if (app->ws.tab_count >= TERM_MAX_TABS) break;
+        input_reset_layout_refs(&app->input);
         TermPane *prev = workspace_active_pane(&app->ws);
         int cols = prev ? prev->cols : 80;
         int rows = prev ? prev->rows : 24;
-        TermPane *pane = spawn_new_pane(app, cols, rows);
+        char cwd[TERM_MAX_CWD_BYTES];
+        const char *wd = pane_current_cwd(prev, cwd, sizeof(cwd)) ? cwd : NULL;
+        TermPane *pane = spawn_new_pane(app, cols, rows, wd);
         if (!pane) break;
         if (!workspace_add_tab(&app->ws, pane)) {
             destroy_pane(pane, app);
@@ -382,6 +531,7 @@ static void handle_action(TermApp *app, TermAction act)
     }
     case TERM_ACTION_SPLIT_VERT:
     case TERM_ACTION_SPLIT_HORIZ: {
+        input_reset_layout_refs(&app->input);
         TermSplitDir dir = (act.kind == TERM_ACTION_SPLIT_VERT)
                                ? TERM_SPLIT_VERTICAL : TERM_SPLIT_HORIZONTAL;
         TermPane *prev = workspace_active_pane(&app->ws);
@@ -389,7 +539,9 @@ static void handle_action(TermApp *app, TermAction act)
         int rows = prev ? (dir == TERM_SPLIT_HORIZONTAL ? prev->rows / 2 : prev->rows) : 12;
         if (cols < 2) cols = 2;
         if (rows < 1) rows = 1;
-        TermPane *pane = spawn_new_pane(app, cols, rows);
+        char cwd[TERM_MAX_CWD_BYTES];
+        const char *wd = pane_current_cwd(prev, cwd, sizeof(cwd)) ? cwd : NULL;
+        TermPane *pane = spawn_new_pane(app, cols, rows, wd);
         if (!pane) break;
         if (!workspace_split_active(&app->ws, dir, pane)) {
             destroy_pane(pane, app);
@@ -400,20 +552,34 @@ static void handle_action(TermApp *app, TermAction act)
         break;
     }
     case TERM_ACTION_CLOSE_PANE: {
+        input_reset_layout_refs(&app->input);
         TermPane *active = workspace_active_pane(&app->ws);
         if (!active) { app->running = false; break; }
         if (app->cfg.confirm_close_running && active->term &&
             terminal_command_running(active->term)) {
             if (!confirm_close_running(&app->win, false)) break;
         }
-        if (app->input.mouse_drag_pane == active) app->input.mouse_drag_pane = NULL;
         bool still_open = workspace_close_pane(&app->ws, active, destroy_pane, app);
         if (!still_open) { app->running = false; break; }
         sync_pane_sizes(app);
         sync_active_context(app, NULL, true);
         break;
     }
+    case TERM_ACTION_CLOSE_TAB: {
+        int idx = act.index;
+        if (idx < 0 || idx >= app->ws.tab_count) break;
+        input_reset_layout_refs(&app->input);
+        if (app->cfg.confirm_close_running && workspace_tab_has_running(&app->ws, idx)) {
+            if (!confirm_close_running(&app->win, false)) break;
+        }
+        bool still_open = workspace_close_tab(&app->ws, idx, destroy_pane, app);
+        if (!still_open) { app->running = false; break; }
+        sync_pane_sizes(app);
+        sync_active_context(app, NULL, true);
+        break;
+    }
     case TERM_ACTION_NEXT_TAB: {
+        input_reset_layout_refs(&app->input);
         TermPane *prev = workspace_active_pane(&app->ws);
         workspace_cycle_tab(&app->ws, +1);
         sync_active_context(app, prev, true);
@@ -421,6 +587,7 @@ static void handle_action(TermApp *app, TermAction act)
         break;
     }
     case TERM_ACTION_PREV_TAB: {
+        input_reset_layout_refs(&app->input);
         TermPane *prev = workspace_active_pane(&app->ws);
         workspace_cycle_tab(&app->ws, -1);
         sync_active_context(app, prev, true);
@@ -428,6 +595,7 @@ static void handle_action(TermApp *app, TermAction act)
         break;
     }
     case TERM_ACTION_TAB_INDEX: {
+        input_reset_layout_refs(&app->input);
         TermPane *prev = workspace_active_pane(&app->ws);
         workspace_select_tab(&app->ws, act.index);
         sync_active_context(app, prev, true);
@@ -466,6 +634,12 @@ static void handle_action(TermApp *app, TermAction act)
         }
         break;
     }
+    case TERM_ACTION_COPY:
+        input_copy_selection(&app->input);
+        break;
+    case TERM_ACTION_PASTE:
+        input_paste_clipboard(&app->input);
+        break;
     case TERM_ACTION_ZOOM_IN:
         if (font_set_base_size(&app->font, app->font.base_pt_size + 1.0f)) {
             sync_pane_sizes(app);
@@ -489,14 +663,16 @@ static void handle_action(TermApp *app, TermAction act)
             (void)SDL_SetWindowOpacity(app->win.window, app->cfg.opacity);
             (void)font_reload(&app->font, app->cfg.font_path, app->cfg.font_size,
                               app->win.display_scale);
-            TermPane *panes[TERM_MAX_TOTAL_PANES];
-            size_t count = workspace_collect_panes(&app->ws, panes, TERM_MAX_TOTAL_PANES);
-            for (size_t i = 0; i < count; i++) {
-                if (panes[i]->term) {
-                    terminal_set_default_colors(panes[i]->term, app->cfg.fg, app->cfg.bg, app->cfg.cursor);
-                }
-            }
+            sync_all_pane_colors(app);
             sync_pane_sizes(app);
+            renderer_invalidate(&app->rs);
+        }
+        break;
+    }
+    case TERM_ACTION_CYCLE_THEME: {
+        const char *next = config_next_theme_name(app->cfg.theme);
+        if (config_apply_theme(&app->cfg, next)) {
+            sync_all_pane_colors(app);
             renderer_invalidate(&app->rs);
         }
         break;
@@ -510,6 +686,38 @@ static void handle_action(TermApp *app, TermAction act)
         }
         renderer_invalidate(&app->rs);
         break;
+    case TERM_ACTION_TOGGLE_INSPECTOR:
+        app->inspector_open = !app->inspector_open;
+        renderer_invalidate(&app->rs);
+        break;
+    case TERM_ACTION_CLEAR_SCROLLBACK: {
+        TermPane *p = workspace_active_pane(&app->ws);
+        if (p && p->term) {
+            terminal_clear_scrollback(p->term);
+            p->scrollback_offset = 0;
+            p->sel.active = false;
+            p->sel.has_selection = false;
+            p->dirty = true;
+            renderer_invalidate(&app->rs);
+        }
+        break;
+    }
+    case TERM_ACTION_RESET_TERMINAL: {
+        TermPane *p = workspace_active_pane(&app->ws);
+        if (p && p->term) {
+            terminal_reset(p->term);
+            sync_pane_colors(p, &app->cfg);
+            p->scrollback_offset = 0;
+            p->sel.active = false;
+            p->sel.has_selection = false;
+            p->last_bell_count = terminal_bell_count(p->term);
+            p->bell_flashing = false;
+            p->bell_flash_until_ms = 0;
+            p->dirty = true;
+            renderer_invalidate(&app->rs);
+        }
+        break;
+    }
     case TERM_ACTION_PROMPT_PREV:
         jump_prompt(app, -1);
         break;
@@ -553,10 +761,15 @@ static void dispatch_event(TermApp *app, const SDL_Event *ev)
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         app->win.focused = false;
+        input_reset_layout_refs(&app->input);
         input_handle_focus(&app->input, false);
         renderer_invalidate(&app->rs);
         break;
     case SDL_EVENT_KEY_DOWN:
+        if (app->input.ctx_menu.open && ev->key.key == SDLK_ESCAPE) {
+            input_dismiss_context_menu(&app->input);
+            break;
+        }
         if (app->search.active) {
             SDL_Keycode k = ev->key.key;
             bool shift = (ev->key.mod & SDL_KMOD_SHIFT) != 0;
@@ -578,6 +791,9 @@ static void dispatch_event(TermApp *app, const SDL_Event *ev)
             }
             break;
         }
+        if (app->input.ctx_menu.open) {
+            input_dismiss_context_menu(&app->input);
+        }
         handle_action(app, input_handle_key_down(&app->input, &ev->key));
         break;
     case SDL_EVENT_TEXT_INPUT:
@@ -595,13 +811,21 @@ static void dispatch_event(TermApp *app, const SDL_Event *ev)
         break;
     case SDL_EVENT_TEXT_EDITING:
         break;
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
         if (input_handle_mouse_button_down(&app->input, &ev->button)) {
             sync_active_context(app, NULL, false);
         }
+        TermAction mact = input_take_pending_action(&app->input);
+        if (mact.kind != TERM_ACTION_NONE) {
+            handle_action(app, mact);
+        }
         break;
+    }
     case SDL_EVENT_MOUSE_MOTION:
         input_handle_mouse_motion(&app->input, &ev->motion);
+        if (input_take_layout_dirty(&app->input)) {
+            sync_pane_sizes(app);
+        }
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         input_handle_mouse_button_up(&app->input, &ev->button);
@@ -628,11 +852,19 @@ int main(void)
 
     (void)config_load_default(&app.cfg, app.cfg_path, sizeof(app.cfg_path));
     app.base_font_size = app.cfg.font_size;
+    discover_shell_integration_dir(app.integration_dir, sizeof(app.integration_dir));
 
     /* 1. Spawn initial shell PTY BEFORE SDL_Init so process is single-threaded. */
-    const char *init_shell = (app.cfg.shell[0] != '\0') ? app.cfg.shell : NULL;
+    TerminalPtySpawnOpts init_opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = (app.cfg.shell[0] != '\0') ? app.cfg.shell : NULL,
+        .working_dir = NULL,
+        .shell_integration = app.cfg.shell_integration,
+        .integration_dir = (app.integration_dir[0] != '\0') ? app.integration_dir : NULL,
+    };
     int pty_err = 0;
-    TerminalPty *initial_pty = pty_spawn(80, 24, init_shell, &pty_err);
+    TerminalPty *initial_pty = pty_spawn_ex(&init_opts, &pty_err);
     if (!initial_pty) {
         fprintf(stderr, "terminal: failed to spawn PTY shell (errno=%d)\n", pty_err);
         renderer_destroy(&app.rs);
@@ -644,7 +876,7 @@ int main(void)
     bool sdl_inited = false;
     bool ttf_inited = false;
 
-    if (!SDL_SetAppMetadata("Native Terminal", "0.4.0",
+    if (!SDL_SetAppMetadata("Native Terminal", "0.5.0",
                             "io.github.mahdi_hajizadh.Terminal")) {
         fprintf(stderr, "terminal: SDL_SetAppMetadata warning: %s\n", SDL_GetError());
     }
@@ -662,13 +894,19 @@ int main(void)
     }
     ttf_inited = true;
 
+    /* Re-check integration dir using SDL_GetBasePath() for newly spawned tabs/splits
+     * if it wasn't found via XDG/HOME/cwd earlier. */
+    if (app.integration_dir[0] == '\0') {
+        discover_shell_integration_dir(app.integration_dir, sizeof(app.integration_dir));
+    }
+
     app.wake_event_type = SDL_RegisterEvents(1);
     if (app.wake_event_type == (Uint32)-1) {
         fprintf(stderr, "terminal: SDL_RegisterEvents failed\n");
         goto cleanup;
     }
 
-    if (!window_create(&app.win, "terminal", 900, 560)) {
+    if (!window_create(&app.win, "terminal", app.cfg.window_width, app.cfg.window_height)) {
         goto cleanup;
     }
     (void)SDL_SetWindowOpacity(app.win.window, app.cfg.opacity);
@@ -702,12 +940,12 @@ int main(void)
         goto cleanup;
     }
 
-    if (init_cols != 80 || init_rows != 24) {
-        (void)pty_resize(first_pane->pty, init_cols, init_rows);
-    }
-
     workspace_compute_layout(&app.ws, &app.font, &app.cfg,
                              app.win.px_w, app.win.px_h, app.win.display_scale);
+    if (first_pane->cols != 80 || first_pane->rows != 24) {
+        (void)terminal_resize(first_pane->term, first_pane->cols, first_pane->rows);
+        (void)pty_resize(first_pane->pty, first_pane->cols, first_pane->rows);
+    }
 
     app.input.pane = first_pane;
     app.input.ws = &app.ws;
@@ -721,9 +959,9 @@ int main(void)
     }
 
     Uint64 last_render_ms = SDL_GetTicks();
+    TermRenderOverlays ov = make_overlays(&app);
     renderer_draw_workspace(&app.rs, &app.win, &app.font, &app.ws, &app.cfg,
-                            &app.search, app.input.hover_pane_id, app.input.hover_hyperlink_id,
-                            last_render_ms);
+                            &app.search, &ov, last_render_ms);
 
     app.running = true;
     app.io_wakeup = false;
@@ -791,6 +1029,7 @@ int main(void)
             app.io_wakeup = false;
             more_data = false;
             bool closed_any = false;
+            Uint64 feed_now = SDL_GetTicks();
             for (size_t i = 0; i < pane_count; i++) {
                 TermPane *p = panes[i];
                 bool p_more = false;
@@ -799,12 +1038,21 @@ int main(void)
                                                    &p_more, &p_eof);
                 if (n > 0) {
                     terminal_feed(p->term, app.drain_buf, n);
+                    uint64_t bell_now = terminal_bell_count(p->term);
+                    if (bell_now != p->last_bell_count) {
+                        p->last_bell_count = bell_now;
+                        if (app.cfg.bell_visual) {
+                            p->bell_flashing = true;
+                            p->bell_flash_until_ms = feed_now + TERM_BELL_FLASH_MS;
+                            renderer_invalidate(&app.rs);
+                        }
+                    }
                     p->dirty = true;
                 }
                 if (p_more) more_data = true;
                 if (p_eof) {
                     p->eof_reached = true;
-                    if (app.input.mouse_drag_pane == p) app.input.mouse_drag_pane = NULL;
+                    input_reset_layout_refs(&app.input);
                     bool still_open = workspace_close_pane(&app.ws, p, destroy_pane, &app);
                     closed_any = true;
                     if (!still_open) { app.running = false; break; }
@@ -822,9 +1070,9 @@ int main(void)
         renderer_update_blink(&app.rs, &app.ws, &app.cfg, now);
         if (renderer_needs_draw(&app.rs, &app.ws, &app.win, &app.cfg, now)) {
             if (now - last_render_ms >= TERM_FRAME_INTERVAL_MS || !more_data) {
+                ov = make_overlays(&app);
                 renderer_draw_workspace(&app.rs, &app.win, &app.font, &app.ws, &app.cfg,
-                                        &app.search, app.input.hover_pane_id,
-                                        app.input.hover_hyperlink_id, now);
+                                        &app.search, &ov, now);
                 last_render_ms = now;
             }
         }

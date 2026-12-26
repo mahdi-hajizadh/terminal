@@ -959,6 +959,205 @@ static void test_v04_features(void)
     terminal_destroy(t);
 }
 
+static void check_decrqm(Terminal *t, TestSink *sink, const char *query, const char *expected)
+{
+    sink->reply_len = 0;
+    sink->reply_buf[0] = '\0';
+    feed_str(t, query);
+    if (strcmp(sink->reply_buf, expected) != 0) {
+        fprintf(stderr, "DECRQM %s: got '%s', expected '%s'\n",
+                query + 2, sink->reply_buf + 2, expected + 2);
+        exit(1);
+    }
+}
+
+static void test_v05_features(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(24, 6, 50, &sink);
+
+    /* 1. Initial states */
+    CHECK(strcmp(terminal_cwd(t), "") == 0);
+    CHECK(terminal_bell_count(t) == 0u);
+    CHECK(terminal_reverse_video(t) == false);
+    CHECK(terminal_screen(t)->reverse_video == false);
+    CHECK(terminal_cwd(NULL)[0] == '\0');
+    CHECK(terminal_bell_count(NULL) == 0u);
+    CHECK(terminal_reverse_video(NULL) == false);
+
+    /* 2. DECRQM defaults */
+    check_decrqm(t, &sink, "\x1b[?1$p",    "\x1b[?1;2$y");
+    check_decrqm(t, &sink, "\x1b[?5$p",    "\x1b[?5;2$y");
+    check_decrqm(t, &sink, "\x1b[?6$p",    "\x1b[?6;2$y");
+    check_decrqm(t, &sink, "\x1b[?7$p",    "\x1b[?7;1$y");
+    check_decrqm(t, &sink, "\x1b[?9$p",    "\x1b[?9;2$y");
+    check_decrqm(t, &sink, "\x1b[?25$p",   "\x1b[?25;1$y");
+    check_decrqm(t, &sink, "\x1b[?1000$p", "\x1b[?1000;2$y");
+    check_decrqm(t, &sink, "\x1b[?1002$p", "\x1b[?1002;2$y");
+    check_decrqm(t, &sink, "\x1b[?1003$p", "\x1b[?1003;2$y");
+    check_decrqm(t, &sink, "\x1b[?1004$p", "\x1b[?1004;2$y");
+    check_decrqm(t, &sink, "\x1b[?1006$p", "\x1b[?1006;2$y");
+    check_decrqm(t, &sink, "\x1b[?1049$p", "\x1b[?1049;2$y");
+    check_decrqm(t, &sink, "\x1b[?2004$p", "\x1b[?2004;2$y");
+    check_decrqm(t, &sink, "\x1b[?2026$p", "\x1b[?2026;2$y");
+    check_decrqm(t, &sink, "\x1b[?9999$p", "\x1b[?9999;0$y");
+    check_decrqm(t, &sink, "\x1b[4$p",     "\x1b[4;2$y");
+    check_decrqm(t, &sink, "\x1b[99$p",    "\x1b[99;0$y");
+
+    /* Toggle all supported modes and re-query */
+    feed_str(t, "\x1b[?1h\x1b[?5h\x1b[?6h\x1b[?7l\x1b[?25l"
+                "\x1b[?9h\x1b[?1004h\x1b[?1006h\x1b[?1049h\x1b[?6h"
+                "\x1b[?2004h\x1b[?2026h\x1b[4h");
+    CHECK(terminal_reverse_video(t) == true);
+    CHECK(terminal_screen(t)->reverse_video == true);
+
+    check_decrqm(t, &sink, "\x1b[?1$p",    "\x1b[?1;1$y");
+    check_decrqm(t, &sink, "\x1b[?5$p",    "\x1b[?5;1$y");
+    check_decrqm(t, &sink, "\x1b[?6$p",    "\x1b[?6;1$y");
+    check_decrqm(t, &sink, "\x1b[?7$p",    "\x1b[?7;2$y");
+    check_decrqm(t, &sink, "\x1b[?9$p",    "\x1b[?9;1$y");
+    check_decrqm(t, &sink, "\x1b[?25$p",   "\x1b[?25;2$y");
+    check_decrqm(t, &sink, "\x1b[?1000$p", "\x1b[?1000;2$y");
+    check_decrqm(t, &sink, "\x1b[?1004$p", "\x1b[?1004;1$y");
+    check_decrqm(t, &sink, "\x1b[?1006$p", "\x1b[?1006;1$y");
+    check_decrqm(t, &sink, "\x1b[?1049$p", "\x1b[?1049;1$y");
+    check_decrqm(t, &sink, "\x1b[?2004$p", "\x1b[?2004;1$y");
+    check_decrqm(t, &sink, "\x1b[?2026$p", "\x1b[?2026;1$y");
+    check_decrqm(t, &sink, "\x1b[4$p",     "\x1b[4;1$y");
+
+    feed_str(t, "\x1b[?1000h");
+    check_decrqm(t, &sink, "\x1b[?1000$p", "\x1b[?1000;1$y");
+    check_decrqm(t, &sink, "\x1b[?9$p",    "\x1b[?9;2$y");
+    feed_str(t, "\x1b[?1002h");
+    check_decrqm(t, &sink, "\x1b[?1002$p", "\x1b[?1002;1$y");
+    feed_str(t, "\x1b[?1003h");
+    check_decrqm(t, &sink, "\x1b[?1003$p", "\x1b[?1003;1$y");
+
+    feed_str(t, "\x1b[?5l");
+    CHECK(terminal_reverse_video(t) == false);
+    check_decrqm(t, &sink, "\x1b[?5$p", "\x1b[?5;2$y");
+
+    /* 3. OSC 7 CWD tracking */
+    feed_str(t, "\x1b]7;file://myhost/home/user/projects\x07");
+    CHECK(strcmp(terminal_cwd(t), "/home/user/projects") == 0);
+    /* %20 URL decode + ST terminator */
+    feed_str(t, "\x1b]7;file:///tmp/my%20folder/sub%2Fdir\x1b\\");
+    CHECK(strcmp(terminal_cwd(t), "/tmp/my folder/sub/dir") == 0);
+    /* Percent-encoded Persian UTF-8 path: سلام دنیا */
+    feed_str(t, "\x1b]7;file://localhost/home/user/%D8%B3%D9%84%D8%A7%D9%85%20%D8%AF%D9%86%DB%8C%D8%A7\x07");
+    CHECK(strcmp(terminal_cwd(t), "/home/user/سلام دنیا") == 0);
+    /* Case-insensitive scheme + control char stripping */
+    feed_str(t, "\x1b]7;FILE://host/tmp/ok%00%0a%1b%7f%c2%85%c2%9bdir\x07");
+    CHECK(strcmp(terminal_cwd(t), "/tmp/okdir") == 0);
+    /* Invalid scheme & missing path ignored (previous valid CWD retained) */
+    feed_str(t, "\x1b]7;https://example.com/bad\x07");
+    CHECK(strcmp(terminal_cwd(t), "/tmp/okdir") == 0);
+    feed_str(t, "\x1b]7;file://onlyhost\x07");
+    CHECK(strcmp(terminal_cwd(t), "/tmp/okdir") == 0);
+
+    /* Truncated OSC 7 ignored */
+    {
+        uint8_t huge[4200];
+        size_t pos = 0;
+        memcpy(huge, "\x1b]7;file://h/", 13);
+        pos = 13;
+        memset(huge + pos, 'x', 4100);
+        pos += 4100;
+        huge[pos++] = 0x07;
+        terminal_feed(t, huge, pos);
+        CHECK(strcmp(terminal_cwd(t), "/tmp/okdir") == 0);
+    }
+
+    /* 4. BEL counter (OSC BEL terminator must NOT increment bell_count) */
+    uint64_t b0 = terminal_bell_count(t);
+    feed_str(t, "\x1b]0;title-with-bel\x07");
+    CHECK(terminal_bell_count(t) == b0);
+    feed_str(t, "\x07" "hi" "\x07");
+    CHECK(terminal_bell_count(t) == b0 + 2u);
+
+    /* 5. CSI 18 t (window text area size query) */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[18t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[8;6;24t") == 0);
+    CHECK(terminal_resize(t, 80, 25));
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[18t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[8;25;80t") == 0);
+
+    /* 6. OSC 4;idx;? palette color queries */
+    terminal_set_palette_color(t, 1, 0x112233u);
+    terminal_set_palette_color(t, 15, 0xABCDEFu);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;1;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]4;1;rgb:1111/2222/3333\x1b\\") == 0);
+    /* Multi-entry query */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;1;?;15;?\x1b\\");
+    CHECK(strcmp(sink.reply_buf,
+                 "\x1b]4;1;rgb:1111/2222/3333\x1b\\"
+                 "\x1b]4;15;rgb:abab/cdcd/efef\x1b\\") == 0);
+    /* Xterm 256-cube & grayscale defaults */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;16;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]4;16;rgb:0000/0000/0000\x1b\\") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;196;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]4;196;rgb:ffff/0000/0000\x1b\\") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;232;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]4;232;rgb:0808/0808/0808\x1b\\") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;255;?\x07");
+    CHECK(strcmp(sink.reply_buf, "\x1b]4;255;rgb:eeee/eeee/eeee\x1b\\") == 0);
+    /* Out-of-range index ignored */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b]4;256;?\x07");
+    CHECK(sink.reply_len == 0);
+    terminal_set_palette_color(t, -1, 0xFF0000u);
+    terminal_set_palette_color(t, 256, 0xFF0000u);
+
+    /* 7. terminal_clear_scrollback & terminal_reset */
+    feed_str(t, "\x1b[?1049l\x1b[?5h");
+    for (int i = 0; i < 40; i++)
+        feed_str(t, "line\r\n");
+    feed_str(t, "KEEP");
+    CHECK(terminal_scrollback_count(t) > 0);
+    uint64_t g0 = terminal_generation(t);
+    terminal_clear_scrollback(t);
+    CHECK(terminal_scrollback_count(t) == 0);
+    CHECK(terminal_generation(t) > g0);
+    CHECK(cell_cp(t, 24, 0) == 'K'); /* live screen kept */
+
+    /* Leave parser mid-OSC, then call terminal_reset */
+    feed_str(t, "\x1b_Gi=9,a=T,s=1,v=1,f=24,C=1;////\x1b\\");
+    feed_str(t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+    feed_str(t, "\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+    feed_str(t, "\x1b]0;unfinished");
+    uint64_t b_before_reset = terminal_bell_count(t);
+    terminal_reset(t);
+    CHECK(terminal_reverse_video(t) == false);
+    CHECK(terminal_screen(t)->reverse_video == false);
+    CHECK(terminal_alt_screen(t) == false);
+    CHECK(terminal_scrollback_count(t) == 0);
+    CHECK(gfx_placement_count(terminal_graphics(t)) == 0u);
+    CHECK(terminal_hyperlink_uri(t, 1) == NULL);
+    CHECK(terminal_bell_count(t) == b_before_reset); /* monotonic */
+    /* Parser cleanly recovered to GROUND */
+    feed_str(t, "OK");
+    CHECK(cell_cp(t, 0, 0) == 'O' && cell_cp(t, 0, 1) == 'K');
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -974,6 +1173,7 @@ int main(void)
     test_split_byte_determinism();
     test_v02_protocol_and_modes();
     test_v04_features();
+    test_v05_features();
 
     printf("test_screen: all tests passed\n");
     return 0;

@@ -30,7 +30,61 @@ extern "C" {
 #define TERM_CFG_CURSOR_UNDERLINE 1
 #define TERM_CFG_CURSOR_BAR 2
 
+#define TERM_TAB_BAR_AUTO 0
+#define TERM_TAB_BAR_ALWAYS 1
+#define TERM_TAB_BAR_NEVER 2
+
+#define TERM_CFG_DEFAULT_WINDOW_WIDTH 920
+#define TERM_CFG_DEFAULT_WINDOW_HEIGHT 580
+#define TERM_CFG_MIN_WINDOW_WIDTH 320
+#define TERM_CFG_MAX_WINDOW_WIDTH 3840
+#define TERM_CFG_MIN_WINDOW_HEIGHT 200
+#define TERM_CFG_MAX_WINDOW_HEIGHT 2160
+
+#define TERM_CFG_MAX_KEYBINDS 64
+
 #define TERM_CFG_DEFAULT_THEME "charcoal"
+
+typedef enum {
+    TERM_MOD_CTRL  = (1u << 0),
+    TERM_MOD_SHIFT = (1u << 1),
+    TERM_MOD_ALT   = (1u << 2),
+    TERM_MOD_SUPER = (1u << 3),
+} TermKeybindMod;
+
+typedef enum {
+    TERM_KB_NONE = 0,
+    TERM_KB_NEW_TAB,
+    TERM_KB_CLOSE_PANE,
+    TERM_KB_SPLIT_RIGHT,
+    TERM_KB_SPLIT_DOWN,
+    TERM_KB_NEXT_TAB,
+    TERM_KB_PREV_TAB,
+    TERM_KB_FOCUS_LEFT,
+    TERM_KB_FOCUS_RIGHT,
+    TERM_KB_FOCUS_UP,
+    TERM_KB_FOCUS_DOWN,
+    TERM_KB_COPY,
+    TERM_KB_PASTE,
+    TERM_KB_SEARCH,
+    TERM_KB_PROMPT_PREV,
+    TERM_KB_PROMPT_NEXT,
+    TERM_KB_ZOOM_IN,
+    TERM_KB_ZOOM_OUT,
+    TERM_KB_ZOOM_RESET,
+    TERM_KB_RELOAD_CONFIG,
+    TERM_KB_TOGGLE_INSPECTOR,
+    TERM_KB_CYCLE_THEME,
+    TERM_KB_CLEAR_SCROLLBACK,
+    TERM_KB_RESET_TERMINAL,
+    TERM_KB_NOOP,
+} TermKeybindAction;
+
+typedef struct {
+    uint8_t mods;
+    char key[24];
+    TermKeybindAction action;
+} TermKeybind;
 
 /* Unpack 0x00RRGGBB color components */
 #define TERM_CFG_COLOR_R(rgb) ((uint8_t)(((rgb) >> 16) & 0xFFu))
@@ -53,9 +107,16 @@ typedef struct {
     bool shell_integration;       /* Default true (OSC 133/7 integration) */
     bool confirm_close_running;   /* Default true (warn closing active command) */
     bool bold_is_bright;          /* Default false (render bold ANSI 0..7 bright) */
+    bool bell_visual;             /* Default true (subtle visual bell flash) */
+    int tab_bar_style;            /* Default TERM_TAB_BAR_AUTO (0=auto, 1=always, 2=never) */
+    int window_width;             /* Default 920, clamped [320, 3840] */
+    int window_height;            /* Default 580, clamped [200, 2160] */
     float opacity;                /* Default 1.0f, clamped [0.25f, 1.0f] */
     char shell[256];              /* Optional override; empty = /bin/bash */
-    char theme[64];               /* Default "charcoal"; 10 built-in presets */
+    char theme[64];               /* Default "charcoal"; 15 built-in presets */
+
+    TermKeybind keybinds[TERM_CFG_MAX_KEYBINDS];
+    int keybind_count;
 
     /* Packed 0x00RRGGBB colors populated by theme and overridable per key */
     uint32_t bg;
@@ -75,9 +136,26 @@ void config_init_defaults(TerminalAppConfig *cfg);
 
 /* Apply a named built-in theme preset ("charcoal", "dracula", "gruvbox",
  * "tokyo-night", "light", "catppuccin-mocha", "nord", "one-dark",
- * "solarized-dark", "rose-pine"). Returns true if the theme was recognized and
+ * "solarized-dark", "rose-pine", "kanagawa", "everforest", "ayu-dark",
+ * "monokai-pro", "github-dark"). Returns true if the theme was recognized and
  * applied; returns false (leaving cfg unchanged) if unknown or invalid. */
 bool config_apply_theme(TerminalAppConfig *cfg, const char *theme_name);
+
+/* Return the next built-in theme name after current (case-insensitive),
+ * wrapping around all 15 presets. Returns "charcoal" if current is NULL,
+ * empty, or unrecognized. */
+const char *config_next_theme_name(const char *current);
+
+/* Match a key event against cfg->keybinds in reverse order so later entries
+ * override earlier ones. key_name is normalized case-insensitively (including
+ * common aliases like "esc"->"escape", "return"->"enter", "equal"->"=").
+ * If a rule matches, sets *matched_out = true (when non-NULL) and returns its
+ * action (which may be TERM_KB_NOOP to unbind a default shortcut). Otherwise
+ * sets *matched_out = false and returns TERM_KB_NONE. */
+TermKeybindAction config_match_keybind(const TerminalAppConfig *cfg,
+                                       uint8_t mods,
+                                       const char *key_name,
+                                       bool *matched_out);
 
 /* Pure, testable INI parser over an in-memory NUL-terminated string.
  * Supports '#' and ';' comments, [sections], whitespace trimming, booleans

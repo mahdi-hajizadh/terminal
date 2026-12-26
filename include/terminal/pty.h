@@ -24,6 +24,15 @@ typedef struct TerminalIoThread TerminalIoThread;
  * non-blocking (e.g. SDL_PushEvent). */
 typedef void (*TerminalWakeUiFn)(void *user);
 
+typedef struct {
+    int cols;
+    int rows;
+    const char *shell_path;
+    const char *working_dir;
+    bool shell_integration;
+    const char *integration_dir;
+} TerminalPtySpawnOpts;
+
 /* --------------------------------------------------------------------------
  * PTY & child process lifecycle
  * -------------------------------------------------------------------------- */
@@ -38,6 +47,28 @@ typedef void (*TerminalWakeUiFn)(void *user);
  *
  * Returns a live TerminalPty handle on success, or NULL on failure. */
 TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno);
+
+/* Extended spawn with working directory inheritance and optional zero-config
+ * shell integration (Bash/Zsh).
+ *
+ * If opts->shell_path is NULL/empty, uses $SHELL when executable, else
+ * "/bin/bash".
+ * If opts->working_dir is non-empty and chdir() succeeds, starts there;
+ * otherwise falls back to $HOME, else keeps current working directory.
+ * If opts->shell_integration is true and opts->integration_dir exists:
+ *   - bash: invokes `bash --rcfile <integration_dir>/bash-init.sh` if present.
+ *   - zsh:  sets ZDOTDIR=<integration_dir>/zsh (saving prior ZDOTDIR in
+ *           TERMINAL_ORIG_ZDOTDIR) if <integration_dir>/zsh/.zshrc is present.
+ *
+ * out_errno: optional; receives errno on failure.
+ * Returns a live TerminalPty handle on success, or NULL on failure. */
+TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno);
+
+/* Read the current working directory of the PTY's foreground process group
+ * leader (falling back to the child shell PID) via /proc/<pid>/cwd readlink.
+ * Useful when OSC 7 has not been emitted yet.
+ * Returns true and writes a NUL-terminated path into out_buf on success. */
+bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap);
 
 /* Send TIOCSWINSZ to the PTY master so the kernel updates window size and
  * delivers SIGWINCH to the foreground process group.

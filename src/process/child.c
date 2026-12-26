@@ -63,6 +63,7 @@ void terminal_child_exec(const char *slave_name,
                          const char *exec_path,
                          char *const argv[],
                          char *const envp[],
+                         const char *working_dir,
                          const char *home_dir,
                          int err_fd)
 {
@@ -113,7 +114,13 @@ void terminal_child_exec(const char *slave_name,
 
     reset_signals_and_mask();
 
-    if (home_dir != NULL && home_dir[0] != '\0') {
+    int chdir_ok = 0;
+    if (working_dir != NULL && working_dir[0] != '\0') {
+        if (chdir(working_dir) == 0) {
+            chdir_ok = 1;
+        }
+    }
+    if (!chdir_ok && home_dir != NULL && home_dir[0] != '\0') {
         /* If chdir(HOME) fails, stay in current working directory. */
         if (chdir(home_dir) != 0) {
             /* keep cwd */
@@ -123,7 +130,7 @@ void terminal_child_exec(const char *slave_name,
     /* Inject TERM_PROGRAM and TERM_PROGRAM_VERSION using a stack-allocated
      * pointer array (strictly async-signal-safe, zero heap allocation). */
     static char term_program_entry[] = "TERM_PROGRAM=terminal";
-    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.4.0";
+    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.5.0";
     char *merged_env[2048];
     size_t out = 0;
     int overflow = 0;

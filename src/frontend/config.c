@@ -208,6 +208,96 @@ static const TermThemePreset kThemes[] = {
             0x9CCFD8u, 0xC4A7E7u, 0xEBBCBAu, 0xE0DEF4u,
         },
     },
+    {
+        .name = "kanagawa",
+        .bg = 0x1F1F28u,
+        .fg = 0xDCD7BAu,
+        .cursor = 0xC8C093u,
+        .selection = 0x2D4F67u,
+        .accent = 0x7E9CD8u,
+        .tab_bg = 0x16161Du,
+        .tab_active_bg = 0x2A2A37u,
+        .pane_border = 0x363646u,
+        .pane_active_border = 0x7E9CD8u,
+        .palette = {
+            0x16161Du, 0xC34043u, 0x76946Au, 0xC0A36Eu,
+            0x7E9CD8u, 0x957FB8u, 0x6A9589u, 0xC8C093u,
+            0x727169u, 0xE82424u, 0x98BB6Cu, 0xE6C384u,
+            0x7FB4CAu, 0x938AA9u, 0x7AA89Fu, 0xDCD7BAu,
+        },
+    },
+    {
+        .name = "everforest",
+        .bg = 0x2D353Bu,
+        .fg = 0xD3C6AAu,
+        .cursor = 0xD3C6AAu,
+        .selection = 0x475258u,
+        .accent = 0xA7C080u,
+        .tab_bg = 0x232A2Eu,
+        .tab_active_bg = 0x343F44u,
+        .pane_border = 0x475258u,
+        .pane_active_border = 0xA7C080u,
+        .palette = {
+            0x475258u, 0xE67E80u, 0xA7C080u, 0xDBBC7Fu,
+            0x7FBBB3u, 0xD699B6u, 0x83C092u, 0xD3C6AAu,
+            0x859289u, 0xE67E80u, 0xA7C080u, 0xDBBC7Fu,
+            0x7FBBB3u, 0xD699B6u, 0x83C092u, 0xD3C6AAu,
+        },
+    },
+    {
+        .name = "ayu-dark",
+        .bg = 0x0B0E14u,
+        .fg = 0xBFBDB6u,
+        .cursor = 0xE6B450u,
+        .selection = 0x273747u,
+        .accent = 0x39BAE6u,
+        .tab_bg = 0x07090Du,
+        .tab_active_bg = 0x131721u,
+        .pane_border = 0x1E2430u,
+        .pane_active_border = 0xE6B450u,
+        .palette = {
+            0x11151Cu, 0xEA6C73u, 0x7FD962u, 0xF9AF4Fu,
+            0x53BDFAu, 0xCDA1FAu, 0x90E1C6u, 0xC7C7C7u,
+            0x686868u, 0xF07178u, 0xAAD94Cu, 0xFFB454u,
+            0x59C2FFu, 0xD2A6FFu, 0x95E6CBu, 0xFFFFFFu,
+        },
+    },
+    {
+        .name = "monokai-pro",
+        .bg = 0x2D2A2Eu,
+        .fg = 0xFCFCFAu,
+        .cursor = 0xFCFCFAu,
+        .selection = 0x403E41u,
+        .accent = 0xFFD866u,
+        .tab_bg = 0x221F22u,
+        .tab_active_bg = 0x363337u,
+        .pane_border = 0x49464Au,
+        .pane_active_border = 0xFFD866u,
+        .palette = {
+            0x403E41u, 0xFF6188u, 0xA9DC76u, 0xFFD866u,
+            0xFC9867u, 0xAB9DF2u, 0x78DCE8u, 0xFCFCFAu,
+            0x727072u, 0xFF6188u, 0xA9DC76u, 0xFFD866u,
+            0xFC9867u, 0xAB9DF2u, 0x78DCE8u, 0xFCFCFAu,
+        },
+    },
+    {
+        .name = "github-dark",
+        .bg = 0x0D1117u,
+        .fg = 0xC9D1D9u,
+        .cursor = 0x58A6FFu,
+        .selection = 0x1F6FEBu,
+        .accent = 0x58A6FFu,
+        .tab_bg = 0x090C10u,
+        .tab_active_bg = 0x161B22u,
+        .pane_border = 0x30363Du,
+        .pane_active_border = 0x58A6FFu,
+        .palette = {
+            0x484F58u, 0xFF7B72u, 0x3FB950u, 0xD29922u,
+            0x58A6FFu, 0xBC8CFFu, 0x39C5CFu, 0xB1BAC4u,
+            0x6E7681u, 0xFFA198u, 0x56D364u, 0xE3B341u,
+            0x79C0FFu, 0xD2A8FFu, 0x56D4DDu, 0xFFFFFFu,
+        },
+    },
 };
 
 static const size_t kThemeCount = sizeof(kThemes) / sizeof(kThemes[0]);
@@ -415,6 +505,302 @@ static bool parse_cursor_style(const char *s, size_t len, int *out)
     return parse_clamped_int(s, len, TERM_CFG_CURSOR_BLOCK, TERM_CFG_CURSOR_BAR, out);
 }
 
+static bool parse_tab_bar_style(const char *s, size_t len, int *out)
+{
+    if (slice_ieq(s, len, "auto")) {
+        *out = TERM_TAB_BAR_AUTO;
+        return true;
+    }
+    if (slice_ieq(s, len, "always")) {
+        *out = TERM_TAB_BAR_ALWAYS;
+        return true;
+    }
+    if (slice_ieq(s, len, "never")) {
+        *out = TERM_TAB_BAR_NEVER;
+        return true;
+    }
+    return parse_clamped_int(s, len, TERM_TAB_BAR_AUTO, TERM_TAB_BAR_NEVER, out);
+}
+
+static bool parse_keybind_mod(const char *s, size_t len, uint8_t *out_bit)
+{
+    if (slice_ieq(s, len, "ctrl") || slice_ieq(s, len, "control")) {
+        *out_bit = (uint8_t)TERM_MOD_CTRL;
+        return true;
+    }
+    if (slice_ieq(s, len, "shift")) {
+        *out_bit = (uint8_t)TERM_MOD_SHIFT;
+        return true;
+    }
+    if (slice_ieq(s, len, "alt") || slice_ieq(s, len, "opt") || slice_ieq(s, len, "option")) {
+        *out_bit = (uint8_t)TERM_MOD_ALT;
+        return true;
+    }
+    if (slice_ieq(s, len, "super") || slice_ieq(s, len, "cmd") ||
+        slice_ieq(s, len, "command") || slice_ieq(s, len, "meta") ||
+        slice_ieq(s, len, "win") || slice_ieq(s, len, "gui")) {
+        *out_bit = (uint8_t)TERM_MOD_SUPER;
+        return true;
+    }
+    return false;
+}
+
+static bool normalize_key_name(const char *s, size_t len, char *out, size_t out_cap)
+{
+    trim_slice(&s, &len);
+    if (len == 0 || out_cap == 0) {
+        return false;
+    }
+
+    const char *canonical = NULL;
+    if (slice_ieq(s, len, "esc") || slice_ieq(s, len, "escape")) {
+        canonical = "escape";
+    } else if (slice_ieq(s, len, "return") || slice_ieq(s, len, "enter")) {
+        canonical = "enter";
+    } else if (slice_ieq(s, len, "pgup") || slice_ieq(s, len, "page_up") ||
+               slice_ieq(s, len, "pageup") || slice_ieq(s, len, "prior")) {
+        canonical = "pageup";
+    } else if (slice_ieq(s, len, "pgdn") || slice_ieq(s, len, "page_down") ||
+               slice_ieq(s, len, "pagedown") || slice_ieq(s, len, "next")) {
+        canonical = "pagedown";
+    } else if (slice_ieq(s, len, "equal") || slice_ieq(s, len, "equals")) {
+        canonical = "=";
+    } else if (slice_ieq(s, len, "minus") || slice_ieq(s, len, "dash")) {
+        canonical = "-";
+    } else if (slice_ieq(s, len, "plus")) {
+        canonical = "+";
+    } else if (slice_ieq(s, len, "arrow_left")) {
+        canonical = "left";
+    } else if (slice_ieq(s, len, "arrow_right")) {
+        canonical = "right";
+    } else if (slice_ieq(s, len, "arrow_up")) {
+        canonical = "up";
+    } else if (slice_ieq(s, len, "arrow_down")) {
+        canonical = "down";
+    }
+
+    if (canonical) {
+        size_t clen = strlen(canonical);
+        if (clen >= out_cap) {
+            return false;
+        }
+        memcpy(out, canonical, clen + 1u);
+        return true;
+    }
+
+    if (len >= out_cap) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x21u || c > 0x7Eu) {
+            return false;
+        }
+        out[i] = (char)tolower(c);
+    }
+    out[len] = '\0';
+    return true;
+}
+
+static bool parse_keybind_action(const char *s, size_t len, TermKeybindAction *out)
+{
+    static const struct {
+        const char *name;
+        TermKeybindAction action;
+    } kActions[] = {
+        { "new_tab",          TERM_KB_NEW_TAB },
+        { "close_pane",       TERM_KB_CLOSE_PANE },
+        { "split_right",      TERM_KB_SPLIT_RIGHT },
+        { "split_down",       TERM_KB_SPLIT_DOWN },
+        { "next_tab",         TERM_KB_NEXT_TAB },
+        { "prev_tab",         TERM_KB_PREV_TAB },
+        { "previous_tab",     TERM_KB_PREV_TAB },
+        { "focus_left",       TERM_KB_FOCUS_LEFT },
+        { "focus_right",      TERM_KB_FOCUS_RIGHT },
+        { "focus_up",         TERM_KB_FOCUS_UP },
+        { "focus_down",       TERM_KB_FOCUS_DOWN },
+        { "copy",             TERM_KB_COPY },
+        { "paste",            TERM_KB_PASTE },
+        { "search",           TERM_KB_SEARCH },
+        { "prompt_prev",      TERM_KB_PROMPT_PREV },
+        { "prompt_next",      TERM_KB_PROMPT_NEXT },
+        { "zoom_in",          TERM_KB_ZOOM_IN },
+        { "zoom_out",         TERM_KB_ZOOM_OUT },
+        { "zoom_reset",       TERM_KB_ZOOM_RESET },
+        { "reload_config",    TERM_KB_RELOAD_CONFIG },
+        { "toggle_inspector", TERM_KB_TOGGLE_INSPECTOR },
+        { "inspector",        TERM_KB_TOGGLE_INSPECTOR },
+        { "cycle_theme",      TERM_KB_CYCLE_THEME },
+        { "clear_scrollback", TERM_KB_CLEAR_SCROLLBACK },
+        { "reset_terminal",   TERM_KB_RESET_TERMINAL },
+        { "noop",             TERM_KB_NOOP },
+        { "unbind",           TERM_KB_NOOP },
+        { "ignore",           TERM_KB_NOOP },
+    };
+
+    for (size_t i = 0; i < sizeof(kActions) / sizeof(kActions[0]); i++) {
+        if (slice_ieq(s, len, kActions[i].name)) {
+            *out = kActions[i].action;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_keybind(const char *val, size_t val_len, TermKeybind *out)
+{
+    strip_matching_quotes(&val, &val_len);
+    trim_slice(&val, &val_len);
+    if (val_len == 0) {
+        return false;
+    }
+
+    /* Split on the LAST '=' so bindings like "ctrl+==zoom_in" parse cleanly. */
+    const char *sep = NULL;
+    for (size_t i = val_len; i > 0; i--) {
+        if (val[i - 1u] == '=') {
+            sep = &val[i - 1u];
+            break;
+        }
+    }
+    if (!sep) {
+        return false;
+    }
+
+    const char *lhs = val;
+    size_t lhs_len = (size_t)(sep - val);
+    const char *rhs = sep + 1;
+    size_t rhs_len = val_len - lhs_len - 1u;
+    trim_slice(&lhs, &lhs_len);
+    trim_slice(&rhs, &rhs_len);
+    if (lhs_len == 0 || rhs_len == 0) {
+        return false;
+    }
+
+    TermKeybindAction action = TERM_KB_NONE;
+    if (!parse_keybind_action(rhs, rhs_len, &action)) {
+        return false;
+    }
+
+    /* Special-case trailing "++" (e.g. "ctrl++=zoom_in") or bare "+" */
+    const char *key_tok = NULL;
+    size_t key_tok_len = 0;
+    const char *mods_slice = lhs;
+    size_t mods_len = 0;
+    bool has_mods = false;
+
+    if (lhs_len == 1u && lhs[0] == '+') {
+        key_tok = "+";
+        key_tok_len = 1u;
+    } else if (lhs_len >= 2u && lhs[lhs_len - 1u] == '+' && lhs[lhs_len - 2u] == '+') {
+        key_tok = "+";
+        key_tok_len = 1u;
+        mods_len = lhs_len - 2u;
+        has_mods = true;
+    } else {
+        const char *last_plus = NULL;
+        for (size_t i = lhs_len; i > 0; i--) {
+            if (lhs[i - 1u] == '+') {
+                last_plus = &lhs[i - 1u];
+                break;
+            }
+        }
+        if (last_plus) {
+            mods_len = (size_t)(last_plus - lhs);
+            has_mods = true;
+            key_tok = last_plus + 1;
+            key_tok_len = lhs_len - mods_len - 1u;
+        } else {
+            key_tok = lhs;
+            key_tok_len = lhs_len;
+        }
+    }
+
+    uint8_t mods = 0;
+    if (has_mods) {
+        if (mods_len == 0 || mods_slice[mods_len - 1u] == '+') {
+            return false;
+        }
+        size_t pos = 0;
+        while (pos < mods_len) {
+            const char *tok = mods_slice + pos;
+            const char *plus = memchr(tok, '+', mods_len - pos);
+            size_t tok_len = plus ? (size_t)(plus - tok) : (mods_len - pos);
+            trim_slice(&tok, &tok_len);
+            if (tok_len == 0) {
+                return false;
+            }
+            uint8_t bit = 0;
+            if (!parse_keybind_mod(tok, tok_len, &bit)) {
+                return false;
+            }
+            mods |= bit;
+            pos = plus ? (size_t)(plus - mods_slice) + 1u : mods_len;
+        }
+    }
+
+    trim_slice(&key_tok, &key_tok_len);
+    uint8_t dummy_mod = 0;
+    if (key_tok_len == 0 || parse_keybind_mod(key_tok, key_tok_len, &dummy_mod)) {
+        return false;
+    }
+
+    char norm_key[sizeof(out->key)];
+    if (!normalize_key_name(key_tok, key_tok_len, norm_key, sizeof(norm_key))) {
+        return false;
+    }
+
+    out->mods = mods;
+    memcpy(out->key, norm_key, sizeof(out->key));
+    out->action = action;
+    return true;
+}
+
+const char *config_next_theme_name(const char *current)
+{
+    if (!current || current[0] == '\0') {
+        return kThemes[0].name;
+    }
+    for (size_t i = 0; i < kThemeCount; i++) {
+        if (strcasecmp(current, kThemes[i].name) == 0) {
+            return kThemes[(i + 1u) % kThemeCount].name;
+        }
+    }
+    return kThemes[0].name;
+}
+
+TermKeybindAction config_match_keybind(const TerminalAppConfig *cfg,
+                                       uint8_t mods,
+                                       const char *key_name,
+                                       bool *matched_out)
+{
+    if (matched_out) {
+        *matched_out = false;
+    }
+    if (!cfg || !key_name || key_name[0] == '\0') {
+        return TERM_KB_NONE;
+    }
+
+    char norm[sizeof(cfg->keybinds[0].key)];
+    if (!normalize_key_name(key_name, strlen(key_name), norm, sizeof(norm))) {
+        return TERM_KB_NONE;
+    }
+
+    int count = cfg->keybind_count;
+    if (count > TERM_CFG_MAX_KEYBINDS) {
+        count = TERM_CFG_MAX_KEYBINDS;
+    }
+    for (int i = count - 1; i >= 0; i--) {
+        if (cfg->keybinds[i].mods == mods && strcmp(cfg->keybinds[i].key, norm) == 0) {
+            if (matched_out) {
+                *matched_out = true;
+            }
+            return cfg->keybinds[i].action;
+        }
+    }
+    return TERM_KB_NONE;
+}
+
 bool config_apply_theme(TerminalAppConfig *cfg, const char *theme_name)
 {
     if (!cfg || !theme_name || theme_name[0] == '\0') {
@@ -460,7 +846,12 @@ void config_init_defaults(TerminalAppConfig *cfg)
     cfg->shell_integration = true;
     cfg->confirm_close_running = true;
     cfg->bold_is_bright = false;
+    cfg->bell_visual = true;
+    cfg->tab_bar_style = TERM_TAB_BAR_AUTO;
+    cfg->window_width = TERM_CFG_DEFAULT_WINDOW_WIDTH;
+    cfg->window_height = TERM_CFG_DEFAULT_WINDOW_HEIGHT;
     cfg->opacity = TERM_CFG_DEFAULT_OPACITY;
+    cfg->keybind_count = 0;
     (void)config_apply_theme(cfg, TERM_CFG_DEFAULT_THEME);
 }
 
@@ -562,6 +953,38 @@ static void apply_kv(TerminalAppConfig *cfg,
     }
     if (slice_ieq(key, key_len, "bold_is_bright")) {
         (void)parse_bool(val, val_len, &cfg->bold_is_bright);
+        return;
+    }
+    if (slice_ieq(key, key_len, "bell_visual")) {
+        (void)parse_bool(val, val_len, &cfg->bell_visual);
+        return;
+    }
+    if (slice_ieq(key, key_len, "tab_bar_style")) {
+        (void)parse_tab_bar_style(val, val_len, &cfg->tab_bar_style);
+        return;
+    }
+    if (slice_ieq(key, key_len, "window_width")) {
+        (void)parse_clamped_int(val, val_len,
+                                TERM_CFG_MIN_WINDOW_WIDTH,
+                                TERM_CFG_MAX_WINDOW_WIDTH,
+                                &cfg->window_width);
+        return;
+    }
+    if (slice_ieq(key, key_len, "window_height")) {
+        (void)parse_clamped_int(val, val_len,
+                                TERM_CFG_MIN_WINDOW_HEIGHT,
+                                TERM_CFG_MAX_WINDOW_HEIGHT,
+                                &cfg->window_height);
+        return;
+    }
+    if (slice_ieq(key, key_len, "keybind")) {
+        if (cfg->keybind_count < TERM_CFG_MAX_KEYBINDS) {
+            TermKeybind kb;
+            memset(&kb, 0, sizeof(kb));
+            if (parse_keybind(val, val_len, &kb)) {
+                cfg->keybinds[cfg->keybind_count++] = kb;
+            }
+        }
         return;
     }
     if (slice_ieq(key, key_len, "opacity")) {
@@ -823,12 +1246,22 @@ bool config_write_example(const char *path)
         "# Render bold ANSI colors 0..7 using their bright 8..15 palette entries\n"
         "bold_is_bright = false\n"
         "\n"
+        "# Flash pane subtly on terminal BEL (0x07)\n"
+        "bell_visual = true\n"
+        "\n"
         "[appearance]\n"
         "# Optional monospace font file path override (empty = auto-discover)\n"
         "# font_path = /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\n"
         "\n"
         "# Font size in points (6.0..72.0)\n"
         "font_size = 15.0\n"
+        "\n"
+        "# Initial window dimensions in pixels (320..3840 x 200..2160)\n"
+        "window_width = 920\n"
+        "window_height = 580\n"
+        "\n"
+        "# Tab bar visibility: auto (when >1 tab), always, or never\n"
+        "tab_bar_style = auto\n"
         "\n"
         "# Window opacity (0.25..1.0)\n"
         "opacity = 1.0\n"
@@ -841,9 +1274,25 @@ bool config_write_example(const char *path)
         "cursor_style = 0\n"
         "cursor_blink = false\n"
         "\n"
+        "[keybinds]\n"
+        "# Ghostty-style custom keybindings: keybind = <mods>+<key>=<action>\n"
+        "# Multiple keybind lines are allowed; later entries override earlier ones.\n"
+        "# Modifiers: ctrl, shift, alt, super\n"
+        "# Actions: new_tab, close_pane, split_right, split_down, next_tab, prev_tab,\n"
+        "#   focus_left, focus_right, focus_up, focus_down, copy, paste, search,\n"
+        "#   prompt_prev, prompt_next, zoom_in, zoom_out, zoom_reset, reload_config,\n"
+        "#   toggle_inspector, cycle_theme, clear_scrollback, reset_terminal, noop\n"
+        "# Use noop to explicitly unbind a built-in shortcut:\n"
+        "# keybind = ctrl+shift+t=new_tab\n"
+        "# keybind = ctrl+shift+d=split_right\n"
+        "# keybind = ctrl+shift+i=toggle_inspector\n"
+        "# keybind = ctrl+alt+t=cycle_theme\n"
+        "# keybind = ctrl+shift+w=noop\n"
+        "\n"
         "[colors]\n"
-        "# Built-in themes: charcoal, dracula, gruvbox, tokyo-night, light,\n"
-        "#   catppuccin-mocha, nord, one-dark, solarized-dark, rose-pine\n"
+        "# Built-in themes (15): charcoal, dracula, gruvbox, tokyo-night, light,\n"
+        "#   catppuccin-mocha, nord, one-dark, solarized-dark, rose-pine,\n"
+        "#   kanagawa, everforest, ayu-dark, monokai-pro, github-dark\n"
         "theme = charcoal\n"
         "\n"
         "# Optional per-color hex overrides (#RRGGBB) applied on top of theme:\n"

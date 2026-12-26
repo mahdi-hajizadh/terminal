@@ -1,5 +1,7 @@
 #include "terminal/graphics.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <png.h>
 #include <setjmp.h>
@@ -7,16 +9,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #define GFX_DEFAULT_CELL_W 8u
 #define GFX_DEFAULT_CELL_H 16u
 #define GFX_MAX_CELL_SPAN  4096
+#define GFX_MAX_PATH_LEN   4096u
+#define GFX_MAX_SHM_NAME   255u
 
 typedef struct {
     char     action;     /* 't', 'T', 'p', 'd', 'q' */
     bool     has_action;
-    char     medium;     /* 'd' direct (others rejected) */
+    char     medium;     /* 'd' direct, 'f' file, 't' temp file, 's' shm */
     char     compress;   /* 0 or 'z' */
     char     del_mode;   /* 'a','A','i','I','c','C','y','Y','x','X','z','Z' */
     uint32_t format;     /* 24 (RGB), 32 (RGBA), 100 (PNG) */
@@ -26,8 +33,12 @@ typedef struct {
     uint32_t place_id;   /* p */
     uint32_t cols;       /* c */
     uint32_t rows;       /* r */
-    uint32_t x;          /* x (1-based for delete) */
-    uint32_t y;          /* y (1-based for delete) */
+    uint32_t x;          /* x (1-based for delete; 0-based pixel src_x for T/p) */
+    uint32_t y;          /* y (1-based for delete; 0-based pixel src_y for T/p) */
+    uint32_t src_w;      /* w (source rect width in pixels for T/p) */
+    uint32_t src_h;      /* h (source rect height in pixels for T/p) */
+    uint64_t data_size;  /* S (bytes to read from file/shm) */
+    uint64_t data_offset;/* O (byte offset in file/shm) */
     int32_t  z_index;    /* z */
     uint32_t more;       /* m (0 or 1) */
     uint32_t quiet;      /* q (0, 1, 2) */
@@ -130,6 +141,27 @@ static bool parse_u32(const uint8_t *s, size_t len, uint32_t *out)
         }
     }
     *out = (uint32_t)val;
+    return true;
+}
+
+static bool parse_u64(const uint8_t *s, size_t len, uint64_t *out)
+{
+    if (len == 0) {
+        return false;
+    }
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t ch = s[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        uint64_t d = (uint64_t)(ch - '0');
+        if (val > (UINT64_MAX - d) / 10u) {
+            return false;
+        }
+        val = val * 10u + d;
+    }
+    *out = val;
     return true;
 }
 
@@ -274,6 +306,30 @@ static bool gfx_parse_controls(const uint8_t *ctrl, size_t len,
             case 'y':
                 if (!parse_u32(val, vlen, &opt->y)) {
                     *err_msg = "EINVAL:invalid y";
+                    return false;
+                }
+                break;
+            case 'w':
+                if (!parse_u32(val, vlen, &opt->src_w)) {
+                    *err_msg = "EINVAL:invalid w";
+                    return false;
+                }
+                break;
+            case 'h':
+                if (!parse_u32(val, vlen, &opt->src_h)) {
+                    *err_msg = "EINVAL:invalid h";
+                    return false;
+                }
+                break;
+            case 'S':
+                if (!parse_u64(val, vlen, &opt->data_size)) {
+                    *err_msg = "EINVAL:invalid size";
+                    return false;
+                }
+                break;
+            case 'O':
+                if (!parse_u64(val, vlen, &opt->data_offset)) {
+                    *err_msg = "EINVAL:invalid offset";
                     return false;
                 }
                 break;
@@ -906,10 +962,42 @@ static bool gfx_add_placement(TerminalGraphics *g,
 {
     (void)term_rows;
 
+    uint32_t img_w = img->pub.width;
+    uint32_t img_h = img->pub.height;
+    uint32_t src_x = 0u, src_y = 0u, src_w = 0u, src_h = 0u;
+    uint32_t eff_w = img_w;
+    uint32_t eff_h = img_h;
+
+    if (opt->x != 0u || opt->y != 0u || opt->src_w != 0u || opt->src_h != 0u) {
+        uint32_t sx = opt->x;
+        uint32_t sy = opt->y;
+        if (sx >= img_w) {
+            sx = img_w - 1u;
+        }
+        if (sy >= img_h) {
+            sy = img_h - 1u;
+        }
+        uint32_t max_w = img_w - sx;
+        uint32_t max_h = img_h - sy;
+        uint32_t sw = opt->src_w;
+        uint32_t sh = opt->src_h;
+        if (sw == 0u || sw > max_w) {
+            sw = max_w;
+        }
+        if (sh == 0u || sh > max_h) {
+            sh = max_h;
+        }
+        src_x = sx;
+        src_y = sy;
+        src_w = sw;
+        src_h = sh;
+        eff_w = sw;
+        eff_h = sh;
+    }
+
     int cols = 1;
     int rows = 1;
-    gfx_compute_cell_span(img->pub.width, img->pub.height,
-                          opt->cols, opt->rows, &cols, &rows);
+    gfx_compute_cell_span(eff_w, eff_h, opt->cols, opt->rows, &cols, &rows);
 
     TerminalGfxPlacement p;
     p.image_id     = img->pub.id;
@@ -919,6 +1007,10 @@ static bool gfx_add_placement(TerminalGraphics *g,
     p.cols         = cols;
     p.rows         = rows;
     p.z_index      = opt->z_index;
+    p.src_x        = src_x;
+    p.src_y        = src_y;
+    p.src_w        = src_w;
+    p.src_h        = src_h;
 
     bool replaced = false;
     if (p.placement_id != 0u) {
@@ -968,6 +1060,259 @@ static bool gfx_add_placement(TerminalGraphics *g,
     return true;
 }
 
+/* ---------- local transfer mediums (t=f, t=t, t=s) ---------- */
+
+static bool gfx_decode_cstr(const uint8_t *b64_data, size_t b64_len,
+                            size_t max_bytes,
+                            char **out_str, size_t *out_len,
+                            const char **err_msg)
+{
+    *out_str = NULL;
+    *out_len = 0;
+
+    uint8_t *dec = NULL;
+    size_t dec_len = 0;
+    if (!gfx_b64_decode(b64_data, b64_len, max_bytes, &dec, &dec_len)) {
+        *err_msg = "EINVAL:invalid base64 path payload";
+        return false;
+    }
+    if (dec_len == 0 || memchr(dec, '\0', dec_len) != NULL) {
+        free(dec);
+        *err_msg = "EINVAL:empty or NUL-containing path";
+        return false;
+    }
+    char *s = malloc(dec_len + 1u);
+    if (!s) {
+        free(dec);
+        *err_msg = "ENOMEM:out of memory";
+        return false;
+    }
+    memcpy(s, dec, dec_len);
+    s[dec_len] = '\0';
+    free(dec);
+    *out_str = s;
+    *out_len = dec_len;
+    return true;
+}
+
+static bool gfx_path_has_prefix_dir(const char *path, const char *dir)
+{
+    if (!path || !dir || dir[0] != '/') {
+        return false;
+    }
+    size_t dlen = strlen(dir);
+    while (dlen > 1u && dir[dlen - 1u] == '/') {
+        dlen--;
+    }
+    if (dlen <= 1u) {
+        return false;
+    }
+    if (strncmp(path, dir, dlen) != 0) {
+        return false;
+    }
+    return path[dlen] == '/';
+}
+
+static bool gfx_path_has_dotdot(const char *path)
+{
+    const char *p = path;
+    while (*p != '\0') {
+        if (p[0] == '.' && p[1] == '.' &&
+            (p[2] == '/' || p[2] == '\0') &&
+            (p == path || p[-1] == '/')) {
+            return true;
+        }
+        p++;
+    }
+    return false;
+}
+
+/* Kitty spec safety rule for t=t: only unlink temp files located under /tmp/
+ * or $TMPDIR/ whose path contains "tty-graphics-protocol". */
+static bool gfx_should_unlink_temp(const char *path)
+{
+    if (!path || strstr(path, "tty-graphics-protocol") == NULL) {
+        return false;
+    }
+    if (gfx_path_has_dotdot(path)) {
+        return false;
+    }
+    if (gfx_path_has_prefix_dir(path, "/tmp")) {
+        return true;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (tmpdir && gfx_path_has_prefix_dir(path, tmpdir)) {
+        return true;
+    }
+    return false;
+}
+
+static bool gfx_read_fd_bounded(int fd, uint64_t req_size, uint64_t req_offset,
+                                uint8_t **out_buf, size_t *out_len,
+                                bool *out_is_reg, const char **err_msg)
+{
+    *out_buf = NULL;
+    *out_len = 0;
+    if (out_is_reg) {
+        *out_is_reg = false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        *err_msg = "EIO:fstat failed";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *err_msg = "EINVAL:source is not a regular file";
+        return false;
+    }
+    if (out_is_reg) {
+        *out_is_reg = true;
+    }
+    if (st.st_size < 0) {
+        *err_msg = "EIO:invalid file size";
+        return false;
+    }
+    uint64_t fsize = (uint64_t)st.st_size;
+    if (fsize > TERM_GFX_MAX_PAYLOAD) {
+        *err_msg = "ENOMEM:file exceeds maximum payload size";
+        return false;
+    }
+    if (req_offset > fsize) {
+        *err_msg = "EINVAL:offset exceeds file size";
+        return false;
+    }
+    uint64_t avail = fsize - req_offset;
+    if (req_size > avail) {
+        *err_msg = "EINVAL:size exceeds available data";
+        return false;
+    }
+    uint64_t to_read = (req_size > 0u) ? req_size : avail;
+    if (to_read == 0u) {
+        *err_msg = "EINVAL:empty payload";
+        return false;
+    }
+    if (to_read > TERM_GFX_MAX_PAYLOAD) {
+        *err_msg = "ENOMEM:payload exceeds limit";
+        return false;
+    }
+
+    uint8_t *buf = malloc((size_t)to_read);
+    if (!buf) {
+        *err_msg = "ENOMEM:out of memory";
+        return false;
+    }
+
+    size_t total = 0;
+    size_t target = (size_t)to_read;
+    while (total < target) {
+        off_t off = (off_t)(req_offset + (uint64_t)total);
+        ssize_t n = pread(fd, buf + total, target - total, off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            *err_msg = "EIO:read failed";
+            return false;
+        }
+        if (n == 0) {
+            free(buf);
+            *err_msg = "EIO:unexpected EOF";
+            return false;
+        }
+        total += (size_t)n;
+    }
+
+    *out_buf = buf;
+    *out_len = total;
+    return true;
+}
+
+static bool gfx_read_file_medium(const GfxOptions *opt,
+                                 const uint8_t *b64_data, size_t b64_len,
+                                 bool is_temp,
+                                 uint8_t **out_buf, size_t *out_len,
+                                 const char **err_msg)
+{
+    char *path = NULL;
+    size_t path_len = 0;
+    if (!gfx_decode_cstr(b64_data, b64_len, GFX_MAX_PATH_LEN,
+                         &path, &path_len, err_msg)) {
+        return false;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        free(path);
+        *err_msg = "ENOENT:failed to open file";
+        return false;
+    }
+
+    bool is_reg = false;
+    bool ok = gfx_read_fd_bounded(fd, opt->data_size, opt->data_offset,
+                                  out_buf, out_len, &is_reg, err_msg);
+    close(fd);
+
+    if (is_temp && is_reg && gfx_should_unlink_temp(path)) {
+        (void)unlink(path);
+    }
+
+    free(path);
+    return ok;
+}
+
+static bool gfx_is_valid_shm_name(const char *name, size_t len)
+{
+    if (len < 2u || len > GFX_MAX_SHM_NAME || name[0] != '/') {
+        return false;
+    }
+    if (strchr(name + 1, '/') != NULL) {
+        return false;
+    }
+    if (strcmp(name, "/.") == 0 || strcmp(name, "/..") == 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool gfx_read_shm_medium(const GfxOptions *opt,
+                                const uint8_t *b64_data, size_t b64_len,
+                                uint8_t **out_buf, size_t *out_len,
+                                const char **err_msg)
+{
+    char *name = NULL;
+    size_t name_len = 0;
+    if (!gfx_decode_cstr(b64_data, b64_len, GFX_MAX_SHM_NAME,
+                         &name, &name_len, err_msg)) {
+        return false;
+    }
+    if (!gfx_is_valid_shm_name(name, name_len)) {
+        free(name);
+        *err_msg = "EINVAL:invalid shared memory name";
+        return false;
+    }
+
+    int fd = shm_open(name, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        free(name);
+        *err_msg = "ENOENT:failed to open shared memory object";
+        return false;
+    }
+
+    bool is_reg = false;
+    bool ok = gfx_read_fd_bounded(fd, opt->data_size, opt->data_offset,
+                                  out_buf, out_len, &is_reg, err_msg);
+    close(fd);
+
+    if (is_reg) {
+        (void)shm_unlink(name);
+    }
+
+    free(name);
+    return ok;
+}
+
 /* ---------- image payload decoding ---------- */
 
 static bool gfx_decode_image(const GfxOptions *opt,
@@ -981,8 +1326,9 @@ static bool gfx_decode_image(const GfxOptions *opt,
     *out_w     = 0;
     *out_h     = 0;
 
-    if (opt->medium != 'd') {
-        *err_msg = "ENOTSUP:only direct transmission (t=d) supported";
+    if (opt->medium != 'd' && opt->medium != 'f' &&
+        opt->medium != 't' && opt->medium != 's') {
+        *err_msg = "ENOTSUP:unsupported transmission medium";
         return false;
     }
     if (opt->compress != 0 && opt->compress != 'z') {
@@ -1018,9 +1364,34 @@ static bool gfx_decode_image(const GfxOptions *opt,
 
     uint8_t *decoded = NULL;
     size_t decoded_len = 0;
-    if (!gfx_b64_decode(b64_data, b64_len, TERM_GFX_MAX_PAYLOAD,
-                        &decoded, &decoded_len)) {
-        *err_msg = "EINVAL:invalid base64 payload";
+    switch (opt->medium) {
+    case 'd':
+        if (!gfx_b64_decode(b64_data, b64_len, TERM_GFX_MAX_PAYLOAD,
+                            &decoded, &decoded_len)) {
+            *err_msg = "EINVAL:invalid base64 payload";
+            return false;
+        }
+        break;
+    case 'f':
+        if (!gfx_read_file_medium(opt, b64_data, b64_len, false,
+                                  &decoded, &decoded_len, err_msg)) {
+            return false;
+        }
+        break;
+    case 't':
+        if (!gfx_read_file_medium(opt, b64_data, b64_len, true,
+                                  &decoded, &decoded_len, err_msg)) {
+            return false;
+        }
+        break;
+    case 's':
+        if (!gfx_read_shm_medium(opt, b64_data, b64_len,
+                                 &decoded, &decoded_len, err_msg)) {
+            return false;
+        }
+        break;
+    default:
+        *err_msg = "ENOTSUP:unsupported transmission medium";
         return false;
     }
 
@@ -1341,6 +1712,16 @@ void gfx_on_scrollback_prune(TerminalGraphics *g, int min_abs_row)
     if (changed) {
         g->generation++;
     }
+}
+
+size_t gfx_image_count(const TerminalGraphics *g)
+{
+    return g ? g->image_count : 0u;
+}
+
+size_t gfx_memory_bytes(const TerminalGraphics *g)
+{
+    return g ? g->total_memory : 0u;
 }
 
 size_t gfx_placement_count(const TerminalGraphics *g)

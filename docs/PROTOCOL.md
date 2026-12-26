@@ -1,6 +1,6 @@
-# Terminal Protocol Support (v0.4.0)
+# Terminal Protocol Support (v0.5.0)
 
-`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.4.0`. This document lists the DEC ANSI, XTerm, OSC, and Kitty sequences implemented as of v0.4.0 and remaining gaps.
+`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.5.0`. This document lists the DEC ANSI, XTerm, OSC, and Kitty sequences implemented as of v0.5.0 and remaining gaps.
 
 ## Parser Rules
 
@@ -22,7 +22,7 @@
 
 | Byte | Name | Behavior |
 |---|---|---|
-| `0x07` | BEL | Terminates `OSC` strings; otherwise ignored (no audible bell) |
+| `0x07` | BEL | Terminates `OSC` strings; otherwise increments monotonic `bell_count` (triggers optional 120 ms visual bell flash when `bell_visual = true`; no audible bell) |
 | `0x08` | BS | Move cursor left 1 column (stops at col 0; clears pending wrap) |
 | `0x09` | HT | Advance to next programmable tab stop (default 8-col stops) |
 | `0x0A` / `0x0B` / `0x0C` | LF / VT / FF | Line feed (scrolls active region if at bottom margin) |
@@ -84,6 +84,7 @@
 | Mode | Name | Behavior |
 |---|---|---|
 | `?1` | DECCKM | Application cursor keys |
+| `?5` | DECSCNM | Reverse video (swaps default fg/bg; reset on `RIS`/`DECSTR`) |
 | `?6` | DECOM | Origin mode |
 | `?7` | DECAWM | Auto-wrap with deferred pending wrap |
 | `?9` | X10 mouse | Button press only |
@@ -98,6 +99,12 @@
 | `?2026` | Synchronized output | Holds redraws until `l` (ESU); 200 ms safety ceiling |
 
 Holding `Shift` bypasses active mouse tracking for local selection and scrollback scrolling.
+
+### Mode & Window Queries (`DECRQM`, `CSI 18 t`)
+
+- `CSI ? Ps $ p` (DEC private `DECRQM`) → `ESC[?Ps;Pm$y` where `Pm` = `1` (set), `2` (reset), `0` (unrecognized). Reports `?1`, `?5`, `?6`, `?7`, `?9`, `?25`, `?1000`, `?1002`, `?1003`, `?1004`, `?1006`, `?1049`, `?2004`, `?2026`.
+- `CSI Ps $ p` (ANSI `DECRQM`) → `ESC[Ps;Pm$y`. Reports ANSI mode `4` (`IRM`).
+- `CSI 18 t` (window text area size query) → `ESC[8;<rows>;<cols>t`.
 
 ### Kitty Keyboard Protocol
 
@@ -114,10 +121,16 @@ When active (`flags != 0`), `input.c` encodes disambiguated keys (`CSI codepoint
 
 ### Kitty Graphics Protocol (`APC G ... ESC \`)
 
-Direct transmission (`t=d`) only (`t=f`/`t`/`s` return `ENOTSUP`):
+Supports direct (`t=d`), file (`t=f`), temp-file (`t=t`), and POSIX shared-memory (`t=s`) transmission mediums:
 
 - Payload format: `ESC _ G key=val,...;base64 ESC \`
+- Mediums:
+  - `t=d` (default): inline base64 data.
+  - `t=f`: base64 file path (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, `<= 16 MiB` before `pread()`); supports `S` (size) and `O` (offset).
+  - `t=t`: same checks as `t=f`, plus unlinks after closing only if regular, no `/../` traversal, under `/tmp/` or `$TMPDIR/`, and containing `"tty-graphics-protocol"`.
+  - `t=s`: single-segment POSIX shm name starting with `/`, `shm_open(O_RDONLY | O_CLOEXEC)` + `S_ISREG`/`<= 16 MiB` + `pread()` (supports `S`/`O`) + `shm_unlink()`.
 - Actions: `a=t` (transmit), `a=T` (transmit + display; `C=1` keeps cursor in place), `a=p` (put placement), `a=d` (`a`/`A` all, `i`/`I` id, `c`/`C` cursor, `y`/`Y` row, `x`/`X` col, `z`/`Z` z-index), `a=q` (query → `ESC_Gi=<id>;OKESC\` unless `q=1`/`q=2`).
+- Source sub-rectangle cropping: `x`/`y`/`w`/`h` on `a=T`/`a=p` (clamped against image dimensions; `0` means full image).
 - Formats: `f=24` (RGB→RGBA), `f=32` (RGBA), `f=100` (PNG via `libpng`), compression `o=z` (zlib inflate).
 - Chunking: `m=1` accumulates chunks up to `16 MiB`; `m=0` finalizes.
 - Limits: max `4096x4096`, max `64 MiB` RGBA store (LRU eviction), max `1024` placements.
@@ -126,7 +139,7 @@ Direct transmission (`t=d`) only (`t=f`/`t`/`s` return `ENOTSUP`):
 
 - `ESC ( B` / `ESC ) B` (ASCII), `ESC ( 0` / `ESC ) 0` (DEC Special Graphics).
 - `ESC =` / `ESC >` (`DECKPAM`/`DECKPNM` no-ops), `CSI 22 t` / `CSI 23 t` (ignored title stack).
-- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR`; `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.4.0 ESC \`.
+- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR`; `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.5.0 ESC \`.
 
 ### Operating System Commands (`OSC`)
 
@@ -136,7 +149,8 @@ Terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
 |---|---|
 | `OSC 0 ; title` / `OSC 2 ; title` | Set window/tab title (UTF-8, C0/DEL/C1 stripped, capped at 512 bytes) |
 | `OSC 1 ; text` | Ignored |
-| `OSC 7 ; file://host/path` | Accepted cleanly from shell integration |
+| `OSC 4 ; idx ; ?` | Query palette color (`0..15` synced via `terminal_set_palette_color`, `16..255` standard xterm cube/grayscale) → `ESC ] 4;idx;rgb:RRRR/GGGG/BBBB ESC \` |
+| `OSC 7 ; file://host/path` | Track active pane CWD (validates `file://`, URL-decodes `%XX`, strips C0/DEL/C1 without splitting UTF-8, capped at 4096 bytes; inherited by new tabs/splits) |
 | `OSC 8 ; params ; uri` | Hyperlink (allowlist `http://`, `https://`, `file://`, `mailto:`, control-stripped, 2048 B / 2048 entries; empty URI closes link) |
 | `OSC 10 ; ?` / `11 ; ?` / `12 ; ?` | Query default fg / bg / cursor color → `ESC ] N;rgb:RRRR/GGGG/BBBB ESC \` |
 | `OSC 52 ; sel ; base64` | Clipboard write (strict Base64, max 1 MiB decoded, gated by `osc52_write`; `?` read query ignored by default) |
@@ -148,8 +162,7 @@ Terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
 - **BiDi:** FriBidi (`FRIBIDI_PAR_LTR`) + HarfBuzz/SDL3_ttf shaping in logical order preserving combining marks and ZWNJ (`U+200C`); pure LTR/ASCII/CJK lines bypass FriBidi.
 - **Ligatures:** When `ligatures = true`, contiguous LTR operator runs of length `2..8` with identical style/hyperlink/underline attributes are shaped via HarfBuzz (`TTF_DIRECTION_LTR`); normal ASCII cells remain on the batched GPU glyph atlas.
 
-## Known Gaps (Not in v0.4.0)
+## Known Gaps (Not in v0.5.0)
 
-- Kitty Graphics file/shared-memory mediums (`t=f`/`t`/`s`).
 - Sixel graphics protocol.
-- Audible bell and visual bell flash.
+- Audible bell.
