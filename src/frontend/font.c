@@ -570,6 +570,42 @@ static void attach_arabic_fallbacks(TTF_Font *arabic_face,
     }
 }
 
+static uint8_t s_gamma_lut[256];
+static bool s_gamma_lut_ready = false;
+
+static void init_gamma_lut(void)
+{
+    if (s_gamma_lut_ready) {
+        return;
+    }
+    /* Compensate for sRGB linear-alpha thinning of light text on dark themes
+     * (similar to Ghostty / CoreText font-thicken gamma correction). */
+    for (int i = 0; i < 256; i++) {
+        double a = (double)i / 255.0;
+        double g = pow(a, 0.78);
+        int v = (int)lround(g * 255.0);
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        s_gamma_lut[i] = (uint8_t)v;
+    }
+    s_gamma_lut_ready = true;
+}
+
+static void apply_alpha_gamma(SDL_Surface *rgba)
+{
+    if (!rgba || !rgba->pixels || rgba->w <= 0 || rgba->h <= 0) {
+        return;
+    }
+    init_gamma_lut();
+    uint8_t *base = (uint8_t *)rgba->pixels;
+    for (int y = 0; y < rgba->h; y++) {
+        uint8_t *row = base + (size_t)y * (size_t)rgba->pitch;
+        for (int x = 0; x < rgba->w; x++) {
+            row[x * 4 + 3] = s_gamma_lut[row[x * 4 + 3]];
+        }
+    }
+}
+
 static void compute_metrics(TermFont *font)
 {
     int advance = 0;
@@ -590,10 +626,15 @@ static void compute_metrics(TermFont *font)
 
     int line_skip = TTF_GetFontLineSkip(font->regular);
     int font_h = TTF_GetFontHeight(font->regular);
-    font->cell_h = line_skip >= font_h ? line_skip : font_h;
-    if (font->cell_h < 1) {
-        font->cell_h = font->pixel_pt_size > 0 ? font->pixel_pt_size : 16;
+    int base_h = line_skip >= font_h ? line_skip : font_h;
+    if (base_h < 1) {
+        base_h = font->pixel_pt_size > 0 ? font->pixel_pt_size : 16;
     }
+    int padded_h = (int)lroundf((float)base_h * 1.15f);
+    if (padded_h < base_h + 2) {
+        padded_h = base_h + 2;
+    }
+    font->cell_h = padded_h;
     font->ascent = TTF_GetFontAscent(font->regular);
 }
 
@@ -614,7 +655,7 @@ static void configure_face_rendering(TTF_Font *face)
     if (!face) {
         return;
     }
-    TTF_SetFontHinting(face, TTF_HINTING_LIGHT_SUBPIXEL);
+    TTF_SetFontHinting(face, TTF_HINTING_LIGHT);
 }
 
 static bool open_fonts_at_scale(TermFont *font, float display_scale)
@@ -991,6 +1032,9 @@ const TermGlyphEntry *font_get_glyph(TermFont *font,
         if (surf->format != SDL_PIXELFORMAT_RGBA32) {
             rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
         }
+        if (rgba) {
+            apply_alpha_gamma(rgba);
+        }
         if (rgba && atlas_alloc(font, rgba->w, rgba->h, &ax, &ay)) {
             SDL_Rect dst = { ax, ay, rgba->w, rgba->h };
             if (SDL_UpdateTexture(font->atlas, &dst, rgba->pixels, rgba->pitch)) {
@@ -1108,10 +1152,20 @@ const TermRunEntry *font_get_shaped_run(TermFont *font,
     }
 
     if (surf && surf->w > 0 && surf->h > 0) {
-        SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
+        SDL_Surface *rgba = surf;
+        if (surf->format != SDL_PIXELFORMAT_RGBA32) {
+            rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
+        }
+        if (rgba) {
+            apply_alpha_gamma(rgba);
+        }
+        SDL_Texture *tex = rgba ? SDL_CreateTextureFromSurface(font->renderer, rgba) : NULL;
+        if (rgba && rgba != surf) {
+            SDL_DestroySurface(rgba);
+        }
         if (tex) {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
             e->texture = tex;
             e->tex_w = surf->w;
             e->tex_h = surf->h;
@@ -1198,10 +1252,20 @@ const TermEmojiEntry *font_get_emoji(TermFont *font,
     SDL_Color white = { 255, 255, 255, 255 };
     SDL_Surface *surf = TTF_RenderText_Blended(font->emoji_face, e->utf8, len, white);
     if (surf && surf->w > 0 && surf->h > 0) {
-        SDL_Texture *tex = SDL_CreateTextureFromSurface(font->renderer, surf);
+        SDL_Surface *rgba = surf;
+        if (surf->format != SDL_PIXELFORMAT_RGBA32) {
+            rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
+        }
+        if (rgba) {
+            apply_alpha_gamma(rgba);
+        }
+        SDL_Texture *tex = rgba ? SDL_CreateTextureFromSurface(font->renderer, rgba) : NULL;
+        if (rgba && rgba != surf) {
+            SDL_DestroySurface(rgba);
+        }
         if (tex) {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+            (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
             e->texture = tex;
             e->tex_w = surf->w;
             e->tex_h = surf->h;

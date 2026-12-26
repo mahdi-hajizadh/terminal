@@ -172,7 +172,7 @@ void window_set_title(TermWindow *win, const char *utf8_title)
     if (!win || !win->window) {
         return;
     }
-    const char *title = (utf8_title && utf8_title[0] != '\0') ? utf8_title : "terminal";
+    const char *title = (utf8_title && utf8_title[0] != '\0') ? utf8_title : "Native Terminal";
     (void)SDL_SetWindowTitle(win->window, title);
 }
 

@@ -1117,7 +1117,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    const char *init_title = (cli.title && cli.title[0] != '\0') ? cli.title : "terminal";
+    const char *init_title = (cli.title && cli.title[0] != '\0') ? cli.title : "Native Terminal";
     if (!window_create(&app.win, init_title, app.cfg.window_width, app.cfg.window_height)) {
         goto cleanup;
     }
