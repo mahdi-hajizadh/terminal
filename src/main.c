@@ -382,6 +382,9 @@ static TermPane *create_pane_from_pty(TermApp *app, TerminalPty *pty, int cols, 
         return NULL;
     }
     sync_pane_colors(pane, &app->cfg);
+    if (app->font.cell_w > 0 && app->font.cell_h > 0) {
+        terminal_set_cell_size(pane->term, app->font.cell_w, app->font.cell_h);
+    }
     pane->last_bell_count = terminal_bell_count(pane->term);
 
     pane->io = io_thread_start(pty_master_fd(pty), wake_ui_cb, app);
@@ -403,6 +406,7 @@ static TermPane *spawn_new_pane(TermApp *app, int cols, int rows, const char *wo
         .shell_path = (app->cfg.shell[0] != '\0') ? app->cfg.shell : NULL,
         .working_dir = (working_dir && working_dir[0] != '\0') ? working_dir : NULL,
         .shell_integration = app->cfg.shell_integration,
+        .cli_toolkit = app->cfg.cli_toolkit,
         .integration_dir = (app->integration_dir[0] != '\0') ? app->integration_dir : NULL,
     };
     int err = 0;
@@ -416,6 +420,13 @@ static TermPane *spawn_new_pane(TermApp *app, int cols, int rows, const char *wo
         (void)pty_close_and_reap(pty, 1500);
         return NULL;
     }
+    if (app->font.cell_w > 0 && app->font.cell_h > 0) {
+        terminal_set_cell_size(pane->term, app->font.cell_w, app->font.cell_h);
+        (void)pty_resize_px(pane->pty, cols, rows,
+                            cols * app->font.cell_w, rows * app->font.cell_h);
+        pane->last_cell_w = app->font.cell_w;
+        pane->last_cell_h = app->font.cell_h;
+    }
     return pane;
 }
 
@@ -424,18 +435,32 @@ static void sync_pane_sizes(TermApp *app)
     workspace_compute_layout(&app->ws, &app->font, &app->cfg,
                              app->win.px_w, app->win.px_h, app->win.display_scale);
 
+    int cell_w = app->font.cell_w > 0 ? app->font.cell_w : 0;
+    int cell_h = app->font.cell_h > 0 ? app->font.cell_h : 0;
+
     TermPane *panes[TERM_MAX_TOTAL_PANES];
     size_t count = workspace_collect_panes(&app->ws, panes, TERM_MAX_TOTAL_PANES);
     for (size_t i = 0; i < count; i++) {
         TermPane *p = panes[i];
         const TerminalScreen *scr = terminal_screen(p->term);
-        if (scr && (scr->columns != p->cols || scr->rows != p->rows)) {
+        bool grid_changed = (scr && (scr->columns != p->cols || scr->rows != p->rows));
+        bool cell_changed = (cell_w > 0 && cell_h > 0 &&
+                             (p->last_cell_w != cell_w || p->last_cell_h != cell_h));
+        if (grid_changed) {
             if (terminal_resize(p->term, p->cols, p->rows)) {
-                (void)pty_resize(p->pty, p->cols, p->rows);
                 int max_sb = terminal_scrollback_count(p->term);
                 if (p->scrollback_offset > max_sb) p->scrollback_offset = max_sb;
                 p->dirty = true;
             }
+        }
+        if (cell_changed) {
+            terminal_set_cell_size(p->term, cell_w, cell_h);
+        }
+        if (grid_changed || cell_changed) {
+            (void)pty_resize_px(p->pty, p->cols, p->rows,
+                                p->cols * cell_w, p->rows * cell_h);
+            p->last_cell_w = cell_w;
+            p->last_cell_h = cell_h;
         }
     }
     renderer_invalidate(&app->rs);
@@ -793,6 +818,9 @@ static void handle_action(TermApp *app, TermAction act)
         if (p && p->term) {
             terminal_reset(p->term);
             sync_pane_colors(p, &app->cfg);
+            if (app->font.cell_w > 0 && app->font.cell_h > 0) {
+                terminal_set_cell_size(p->term, app->font.cell_w, app->font.cell_h);
+            }
             p->scrollback_offset = 0;
             p->sel.active = false;
             p->sel.has_selection = false;
@@ -1042,6 +1070,7 @@ int main(int argc, char **argv)
         .shell_path = (app.cfg.shell[0] != '\0') ? app.cfg.shell : NULL,
         .working_dir = (cli.working_dir && cli.working_dir[0] != '\0') ? cli.working_dir : NULL,
         .shell_integration = app.cfg.shell_integration,
+        .cli_toolkit = app.cfg.cli_toolkit,
         .integration_dir = (app.integration_dir[0] != '\0') ? app.integration_dir : NULL,
         .exec_argv = cli.exec_argv,
     };
@@ -1058,7 +1087,7 @@ int main(int argc, char **argv)
     bool sdl_inited = false;
     bool ttf_inited = false;
 
-    if (!SDL_SetAppMetadata("Native Terminal", "0.6.0",
+    if (!SDL_SetAppMetadata("Native Terminal", "0.7.0",
                             "io.github.mahdi_hajizadh.Terminal")) {
         fprintf(stderr, "terminal: SDL_SetAppMetadata warning: %s\n", SDL_GetError());
     }
@@ -1128,6 +1157,15 @@ int main(int argc, char **argv)
                              app.win.px_w, app.win.px_h, app.win.display_scale);
     if (first_pane->cols != 80 || first_pane->rows != 24) {
         (void)terminal_resize(first_pane->term, first_pane->cols, first_pane->rows);
+    }
+    if (app.font.cell_w > 0 && app.font.cell_h > 0) {
+        terminal_set_cell_size(first_pane->term, app.font.cell_w, app.font.cell_h);
+        (void)pty_resize_px(first_pane->pty, first_pane->cols, first_pane->rows,
+                            first_pane->cols * app.font.cell_w,
+                            first_pane->rows * app.font.cell_h);
+        first_pane->last_cell_w = app.font.cell_w;
+        first_pane->last_cell_h = app.font.cell_h;
+    } else {
         (void)pty_resize(first_pane->pty, first_pane->cols, first_pane->rows);
     }
 

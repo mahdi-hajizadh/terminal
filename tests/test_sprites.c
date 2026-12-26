@@ -71,7 +71,7 @@ static void test_supported_ranges(void)
     for (uint32_t cp = 0x2800u; cp <= 0x28FFu; cp++) {
         CHECK(sprite_is_supported(cp));
     }
-    for (uint32_t cp = 0xE0B0u; cp <= 0xE0B3u; cp++) {
+    for (uint32_t cp = 0xE0B0u; cp <= 0xE0B7u; cp++) {
         CHECK(sprite_is_supported(cp));
     }
 
@@ -88,7 +88,7 @@ static void test_supported_ranges(void)
     CHECK(!sprite_is_supported(0x27FFu));
     CHECK(!sprite_is_supported(0x2900u));
     CHECK(!sprite_is_supported(0xE0AFu));
-    CHECK(!sprite_is_supported(0xE0B4u));
+    CHECK(!sprite_is_supported(0xE0B8u));
     CHECK(!sprite_is_supported(0x1F600u));
 
     /* NULL renderer safety for unsupported returns false */
@@ -132,7 +132,7 @@ static void test_all_sprites_build_in_bounds(void)
             CHECK(g.rect_count == expected_dots);
             check_in_bounds(&g, x0, y0, x0 + w, y0 + h);
         }
-        for (uint32_t cp = 0xE0B0u; cp <= 0xE0B3u; cp++) {
+        for (uint32_t cp = 0xE0B0u; cp <= 0xE0B7u; cp++) {
             SpriteGeometry g;
             CHECK(sprite_build_geometry(cp, x0, y0, w, h, sc, &g));
             CHECK(g.tri_count > 0);
@@ -339,6 +339,39 @@ static void test_braille_and_powerline(void)
     CHECK(g.tri_count == 4);
     CHECK(sprite_build_geometry(0xE0B3u, 0.0f, 0.0f, w, h, 1.0f, &g));
     CHECK(g.tri_count == 4);
+
+    /* Powerline rounded pill caps (Starship U+E0B4..U+E0B7). */
+    const uint32_t pills[4] = {0xE0B4u, 0xE0B5u, 0xE0B6u, 0xE0B7u};
+    for (int p = 0; p < 4; p++) {
+        uint32_t cp = pills[p];
+        float px0 = 5.0f, py0 = 10.0f;
+        float px1 = px0 + w, py1 = py0 + h;
+        CHECK(sprite_build_geometry(cp, px0, py0, w, h, 1.0f, &g));
+        bool filled = (cp == 0xE0B4u || cp == 0xE0B6u);
+        bool right_side = (cp == 0xE0B4u || cp == 0xE0B5u);
+        CHECK(g.rect_count == 0);
+        CHECK(filled ? (g.tri_count == 16) : (g.tri_count == 32));
+        check_in_bounds(&g, px0, py0, px1, py1);
+
+        /* Verify exact edge contact on top, bottom, anchor edge, and apex. */
+        bool hit_top = false, hit_bot = false, hit_left = false, hit_right = false;
+        bool hit_apex = false;
+        for (int i = 0; i < g.tri_count; i++) {
+            float xs[3] = {g.tris[i].x0, g.tris[i].x1, g.tris[i].x2};
+            float ys[3] = {g.tris[i].y0, g.tris[i].y1, g.tris[i].y2};
+            for (int k = 0; k < 3; k++) {
+                if (nearly_eq(ys[k], py0)) { hit_top = true; }
+                if (nearly_eq(ys[k], py1)) { hit_bot = true; }
+                if (nearly_eq(xs[k], px0)) { hit_left = true; }
+                if (nearly_eq(xs[k], px1)) { hit_right = true; }
+                float apex_x = right_side ? px1 : px0;
+                if (nearly_eq(xs[k], apex_x) && nearly_eq(ys[k], py0 + h * 0.5f)) {
+                    hit_apex = true;
+                }
+            }
+        }
+        CHECK(hit_top && hit_bot && hit_left && hit_right && hit_apex);
+    }
 
     printf("PASS: test_braille_and_powerline\n");
 }

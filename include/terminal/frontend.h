@@ -204,9 +204,17 @@ const TermEmojiEntry *font_get_emoji(TermFont *font,
                                      const char *utf8,
                                      size_t len);
 
+/* Private Use Area ranges used by Nerd Font icons (note: callers should
+ * check sprite_is_supported() first for Powerline U+E0B0..U+E0B7). */
+static inline bool font_is_nerd_pua(uint32_t cp)
+{
+    return (cp >= 0xE000u && cp <= 0xF8FFu) ||
+           (cp >= 0xF0000u && cp <= 0xFFFFDu);
+}
+
 static inline bool font_is_emoji_codepoint(uint32_t cp)
 {
-    return cp >= 0x1F000u ||
+    return (cp >= 0x1F000u && cp <= 0x1FAFFu) ||
            (cp >= 0x2600u && cp <= 0x27BFu);
 }
 
@@ -334,6 +342,8 @@ typedef struct TermPane {
     SDL_Rect px_rect;
     int cols;
     int rows;
+    int last_cell_w;
+    int last_cell_h;
 
     /* Back-pointer to app context (lives for entire main()) */
     void *app;

@@ -42,6 +42,17 @@ static unsigned short clamp_dim(int v, unsigned short fallback)
     return (unsigned short)v;
 }
 
+static unsigned short clamp_px(int v)
+{
+    if (v <= 0) {
+        return 0;
+    }
+    if (v > 65535) {
+        return 65535;
+    }
+    return (unsigned short)v;
+}
+
 static const char *path_basename(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -152,11 +163,14 @@ static char *make_env_entry(const char *key, const char *val)
  * the prior ZDOTDIR (if orig_zdotdir is non-NULL) in TERMINAL_ORIG_ZDOTDIR.
  * When fish_xdg_data_dir is non-NULL, prepends it to XDG_DATA_DIRS (defaulting
  * unset/empty XDG_DATA_DIRS to /usr/local/share:/usr/share per XDG spec).
+ * When cli_toolkit is true, sets TERMINAL_CLI_TOOLKIT=1; otherwise strips any
+ * inherited TERMINAL_CLI_TOOLKIT.
  * Returns NULL on allocation failure. */
 static char **build_envp(const char *zsh_zdotdir,
                          const char *orig_zdotdir,
                          const char *fish_xdg_data_dir,
-                         const char *orig_xdg_data_dirs)
+                         const char *orig_xdg_data_dirs,
+                         bool cli_toolkit)
 {
     size_t count = 0;
     if (environ != NULL) {
@@ -165,8 +179,9 @@ static char **build_envp(const char *zsh_zdotdir,
         }
     }
 
-    /* Extra slots: TERM, COLORTERM, ZDOTDIR, TERMINAL_ORIG_ZDOTDIR, XDG_DATA_DIRS, NULL. */
-    char **envp = calloc(count + 6, sizeof(char *));
+    /* Extra slots: TERM, COLORTERM, ZDOTDIR, TERMINAL_ORIG_ZDOTDIR,
+     * XDG_DATA_DIRS, TERMINAL_CLI_TOOLKIT, NULL. */
+    char **envp = calloc(count + 7, sizeof(char *));
     if (envp == NULL) {
         return NULL;
     }
@@ -189,6 +204,8 @@ static char **build_envp(const char *zsh_zdotdir,
             }
             envp[out] = strdup("COLORTERM=truecolor");
             saw_colorterm = true;
+        } else if (has_env_key(e, "TERMINAL_CLI_TOOLKIT", 20)) {
+            continue;
         } else if (zsh_zdotdir != NULL &&
                    (has_env_key(e, "ZDOTDIR", 7) ||
                     has_env_key(e, "TERMINAL_ORIG_ZDOTDIR", 21))) {
@@ -255,6 +272,15 @@ static char **build_envp(const char *zsh_zdotdir,
         out++;
     }
 
+    if (cli_toolkit) {
+        envp[out] = strdup("TERMINAL_CLI_TOOLKIT=1");
+        if (envp[out] == NULL) {
+            free_str_array(envp);
+            return NULL;
+        }
+        out++;
+    }
+
     envp[out] = NULL;
     return envp;
 }
@@ -314,6 +340,7 @@ static TerminalPty *pty_spawn_internal(int cols,
                                        bool shell_integration,
                                        const char *integration_dir,
                                        const char *const *exec_argv,
+                                       bool cli_toolkit,
                                        int *out_errno)
 {
     bool has_exec_argv = (exec_argv != NULL && exec_argv[0] != NULL &&
@@ -456,7 +483,7 @@ static TerminalPty *pty_spawn_internal(int cols,
     }
 
     envp = build_envp(zsh_zdotdir, orig_zdotdir,
-                      fish_xdg_data_dir, orig_xdg_data_dirs);
+                      fish_xdg_data_dir, orig_xdg_data_dirs, cli_toolkit);
     if (envp == NULL) {
         saved_errno = errno ? errno : ENOMEM;
         goto fail;
@@ -574,7 +601,7 @@ fail:
 TerminalPty *pty_spawn(int cols, int rows, const char *shell_path, int *out_errno)
 {
     return pty_spawn_internal(cols, rows, shell_path, false, NULL, false, NULL,
-                              NULL, out_errno);
+                              NULL, false, out_errno);
 }
 
 TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno)
@@ -588,7 +615,8 @@ TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno)
     }
     return pty_spawn_internal(opts->cols, opts->rows, opts->shell_path, true,
                               opts->working_dir, opts->shell_integration,
-                              opts->integration_dir, opts->exec_argv, out_errno);
+                              opts->integration_dir, opts->exec_argv,
+                              opts->cli_toolkit, out_errno);
 }
 
 bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap)
@@ -637,7 +665,7 @@ bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap)
     return false;
 }
 
-int pty_resize(TerminalPty *pty, int cols, int rows)
+int pty_resize_px(TerminalPty *pty, int cols, int rows, int px_w, int px_h)
 {
     if (pty == NULL || pty->master_fd < 0) {
         errno = EBADF;
@@ -648,7 +676,14 @@ int pty_resize(TerminalPty *pty, int cols, int rows)
     memset(&ws, 0, sizeof(ws));
     ws.ws_col = clamp_dim(cols, 80);
     ws.ws_row = clamp_dim(rows, 24);
+    ws.ws_xpixel = clamp_px(px_w);
+    ws.ws_ypixel = clamp_px(px_h);
     return ioctl(pty->master_fd, TIOCSWINSZ, &ws);
+}
+
+int pty_resize(TerminalPty *pty, int cols, int rows)
+{
+    return pty_resize_px(pty, cols, rows, 0, 0);
 }
 
 int pty_master_fd(const TerminalPty *pty)

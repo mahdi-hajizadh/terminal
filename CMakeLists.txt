@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(terminal VERSION 0.6.0 LANGUAGES C ASM_NASM)
+project(terminal VERSION 0.7.0 LANGUAGES C ASM_NASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -250,6 +250,8 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
         assets/shell-integration/bash.sh
         assets/shell-integration/bash-init.sh
         assets/shell-integration/fish.fish
+        assets/shell-integration/cli-tools.sh
+        assets/shell-integration/cli-tools.fish
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/terminal/shell-integration
     )
     install(FILES

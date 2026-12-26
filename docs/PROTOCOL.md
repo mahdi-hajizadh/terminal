@@ -1,6 +1,6 @@
-# Terminal Protocol Support (v0.6.0)
+# Terminal Protocol Support (v0.7.0)
 
-`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.6.0`. This document lists the DEC ANSI, XTerm, DCS, OSC, and Kitty sequences implemented as of v0.6.0 and remaining gaps.
+`terminal` advertises `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=terminal`, and `TERM_PROGRAM_VERSION=0.7.0` (plus `TERMINAL_CLI_TOOLKIT=1` when `cli_toolkit = true`). This document lists the DEC ANSI, XTerm, DCS, OSC, and Kitty sequences implemented as of v0.7.0 and remaining gaps.
 
 ## Parser Rules
 
@@ -103,11 +103,14 @@
 
 Holding `Shift` bypasses active mouse tracking for local selection and scrollback scrolling.
 
-### Mode & Window Queries (`DECRQM`, `CSI 18 t`)
+### Mode & Window Queries (`DECRQM`, `CSI 14 t`, `CSI 16 t`, `CSI 18 t`)
 
 - `CSI ? Ps $ p` (DEC private `DECRQM`) → `ESC[?Ps;Pm$y` where `Pm` = `1` (set), `2` (reset), `0` (unrecognized). Reports `?1`, `?5`, `?6`, `?7`, `?9`, `?25`, `?69`, `?1000`, `?1002`, `?1003`, `?1004`, `?1006`, `?1049`, `?2004`, `?2026`, `?2027`.
 - `CSI Ps $ p` (ANSI `DECRQM`) → `ESC[Ps;Pm$y`. Reports ANSI mode `4` (`IRM`).
-- `CSI 18 t` (window text area size query) → `ESC[8;<rows>;<cols>t`.
+- `CSI 14 t` (window text area size in pixels) → `ESC[4;<rows*cell_h>;<cols*cell_w>t` (uses `terminal_set_cell_size()`, defaulting to `8x16`, clamped `1..512`).
+- `CSI 16 t` (cell size in pixels — used by **Yazi** for Kitty Graphics preview sizing) → `ESC[6;<cell_h>;<cell_w>t`.
+- `CSI 18 t` (window text area size in cells) → `ESC[8;<rows>;<cols>t`.
+- The PTY also reports exact pixel geometry via `TIOCSWINSZ` (`ws_xpixel`/`ws_ypixel`, clamped `0..65535`) via `pty_resize_px()`.
 
 ### Device Control Strings (`DCS`)
 
@@ -143,7 +146,7 @@ Supports direct (`t=d`), file (`t=f`), temp-file (`t=t`), and POSIX shared-memor
 
 - `ESC ( B` / `ESC ) B` (ASCII), `ESC ( 0` / `ESC ) 0` (DEC Special Graphics).
 - `ESC =` / `ESC >` (`DECKPAM`/`DECKPNM` no-ops), `CSI 22 t` / `CSI 23 t` (ignored title stack).
-- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR` (origin-relative under `DECOM` + `?69`); `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.3.0 ESC \`.
+- `CSI 5 n` → `ESC[0n`; `CSI 6 n` → `ESC[row;colR` (origin-relative under `DECOM` + `?69`); `CSI c` / `0 c` → `ESC[?62;c`; `CSI > c` / `> 0 c` → `ESC[>0;10;1c`; `CSI > 0 q` / `> q` → `ESC P >|terminal 0.7.0 ESC \`.
 
 ### Operating System Commands (`OSC`)
 
@@ -170,7 +173,7 @@ Terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
 - **BiDi:** FriBidi (`FRIBIDI_PAR_LTR`) + HarfBuzz/SDL3_ttf shaping in logical order preserving combining marks and ZWNJ (`U+200C`); pure LTR/ASCII/CJK lines bypass FriBidi.
 - **Ligatures:** When `ligatures = true`, contiguous LTR operator runs of length `2..8` with identical style/hyperlink/underline attributes are shaped via HarfBuzz (`TTF_DIRECTION_LTR`); normal ASCII cells remain on the batched GPU glyph atlas.
 
-## Known Gaps (Not in v0.6.0)
+## Known Gaps (Not in v0.7.0)
 
 - Sixel graphics protocol.
 - Audible bell.

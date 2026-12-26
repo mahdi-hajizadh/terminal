@@ -108,6 +108,7 @@ typedef struct {
     bool osc52_write;             /* Default true (allow OSC 52 clipboard write) */
     bool osc52_read;              /* Default false (secure default: deny read) */
     bool shell_integration;       /* Default true (OSC 133/7 integration) */
+    bool cli_toolkit;             /* Default true (yazi/starship/eza/bat/zoxide/fzf) */
     bool confirm_close_running;   /* Default true (warn closing active command) */
     bool bold_is_bright;          /* Default false (render bold ANSI 0..7 bright) */
     bool bell_visual;             /* Default true (subtle visual bell flash) */

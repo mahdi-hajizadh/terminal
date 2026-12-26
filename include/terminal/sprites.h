@@ -35,7 +35,7 @@ typedef struct {
  *   - Box Drawing:      U+2500..U+257F
  *   - Block Elements:   U+2580..U+259F
  *   - Braille Patterns: U+2800..U+28FF
- *   - Powerline:        U+E0B0..U+E0B3
+ *   - Powerline:        U+E0B0..U+E0B7
  */
 bool sprite_is_supported(uint32_t codepoint);
 

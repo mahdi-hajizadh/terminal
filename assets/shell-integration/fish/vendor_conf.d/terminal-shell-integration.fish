@@ -11,6 +11,15 @@ if set -q __terminal_shell_integration_loaded
 end
 set -g __terminal_shell_integration_loaded 1
 
+# Load zero-config Modern CLI Toolkit BEFORE wrapping fish_prompt so Starship's
+# prompt and our OSC 133;B marker compose cleanly.
+if test "$TERMINAL_CLI_TOOLKIT" = "1"
+    set -l __terminal_si_dir (dirname -- (dirname -- (dirname -- (status filename))))
+    if test -r "$__terminal_si_dir/cli-tools.fish"
+        source "$__terminal_si_dir/cli-tools.fish"
+    end
+end
+
 function __terminal_si_emit_osc7
     set -l host "$hostname"
     if test -z "$host"

@@ -46,6 +46,10 @@ struct Terminal {
     /* OSC 4 256-color palette (0x00RRGGBB) */
     uint32_t palette_rgb[256];
 
+    /* Cell pixel dimensions for XTWINOPS CSI 14 t / CSI 16 t */
+    int cell_w_px;
+    int cell_h_px;
+
     /* OSC 7 working directory (sanitized UTF-8, NUL-terminated) */
     char cwd[TERM_MAX_CWD_BYTES + 1];
 
@@ -1150,7 +1154,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 if (csi->param_count == 0 ||
                     !csi->params[0].present ||
                     csi->params[0].value == 0) {
-                    static const char xtv[] = "\x1bP>|terminal 0.3.0\x1b\\";
+                    static const char xtv[] = "\x1bP>|terminal 0.7.0\x1b\\";
                     send_reply(t, xtv, sizeof(xtv) - 1);
                 }
             }
@@ -1455,10 +1459,21 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
     case 't': /* Window ops (XTWINOPS) */
         {
             int op = csi_param_default(csi, 0, 0, false);
-            if (op == 18 && csi->param_count == 1) {
+            if (csi->param_count == 1) {
                 char buf[64];
-                int n = snprintf(buf, sizeof(buf), "\x1b[8;%d;%dt",
+                int n = 0;
+                int cw = (t->cell_w_px > 0) ? t->cell_w_px : 8;
+                int ch = (t->cell_h_px > 0) ? t->cell_h_px : 16;
+                if (op == 14) {
+                    n = snprintf(buf, sizeof(buf), "\x1b[4;%ld;%ldt",
+                                 (long)sb->rows * (long)ch,
+                                 (long)sb->cols * (long)cw);
+                } else if (op == 16) {
+                    n = snprintf(buf, sizeof(buf), "\x1b[6;%d;%dt", ch, cw);
+                } else if (op == 18) {
+                    n = snprintf(buf, sizeof(buf), "\x1b[8;%d;%dt",
                                  sb->rows, sb->cols);
+                }
                 if (n > 0 && (size_t)n < sizeof(buf))
                     send_reply(t, buf, (size_t)n);
             }
@@ -2242,6 +2257,8 @@ Terminal *terminal_create(const TerminalConfig *config)
         t->default_cursor_rgb = config->default_cursor_rgb & 0x00FFFFFFu;
     }
     init_default_palette(t);
+    t->cell_w_px = 8;
+    t->cell_h_px = 16;
     t->auto_wrap = true;
     t->cursor_visible = true;
     t->cursor_style = TERM_CURSOR_BLOCK;
@@ -2506,6 +2523,22 @@ void terminal_set_palette_color(Terminal *t, int index, uint32_t rgb)
     if (!t || index < 0 || index >= 256)
         return;
     t->palette_rgb[index] = rgb & 0x00FFFFFFu;
+}
+
+void terminal_set_cell_size(Terminal *t, int cell_w_px, int cell_h_px)
+{
+    if (!t)
+        return;
+    if (cell_w_px <= 0)
+        cell_w_px = 8;
+    else if (cell_w_px > 512)
+        cell_w_px = 512;
+    if (cell_h_px <= 0)
+        cell_h_px = 16;
+    else if (cell_h_px > 512)
+        cell_h_px = 512;
+    t->cell_w_px = cell_w_px;
+    t->cell_h_px = cell_h_px;
 }
 
 void terminal_clear_scrollback(Terminal *t)

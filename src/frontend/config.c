@@ -862,6 +862,7 @@ void config_print_effective(const TerminalAppConfig *cfg, FILE *out)
     fprintf(out, "osc52_write = %s\n", cfg->osc52_write ? "true" : "false");
     fprintf(out, "osc52_read = %s\n", cfg->osc52_read ? "true" : "false");
     fprintf(out, "shell_integration = %s\n", cfg->shell_integration ? "true" : "false");
+    fprintf(out, "cli_toolkit = %s\n", cfg->cli_toolkit ? "true" : "false");
     fprintf(out, "confirm_close_running = %s\n",
             cfg->confirm_close_running ? "true" : "false");
     fprintf(out, "desktop_notifications = %s\n",
@@ -1006,6 +1007,7 @@ void config_init_defaults(TerminalAppConfig *cfg)
     cfg->osc52_write = true;
     cfg->osc52_read = false;
     cfg->shell_integration = true;
+    cfg->cli_toolkit = true;
     cfg->confirm_close_running = true;
     cfg->bold_is_bright = false;
     cfg->bell_visual = true;
@@ -1110,6 +1112,10 @@ static void apply_kv(TerminalAppConfig *cfg,
     }
     if (slice_ieq(key, key_len, "shell_integration")) {
         (void)parse_bool(val, val_len, &cfg->shell_integration);
+        return;
+    }
+    if (slice_ieq(key, key_len, "cli_toolkit")) {
+        (void)parse_bool(val, val_len, &cfg->cli_toolkit);
         return;
     }
     if (slice_ieq(key, key_len, "confirm_close_running")) {
@@ -1416,6 +1422,9 @@ bool config_write_example(const char *path)
         "\n"
         "# Enable Bash shell integration (OSC 133 prompt marks / OSC 7 cwd)\n"
         "shell_integration = true\n"
+        "\n"
+        "# Enable zero-config Modern CLI Toolkit integration (yazi, starship, eza, bat, zoxide, fzf)\n"
+        "cli_toolkit = true\n"
         "\n"
         "# Warn before closing a pane or window while a command is running\n"
         "confirm_close_running = true\n"

@@ -32,6 +32,7 @@ typedef struct {
     bool shell_integration;
     const char *integration_dir;
     const char *const *exec_argv;
+    bool cli_toolkit;
 } TerminalPtySpawnOpts;
 
 /* --------------------------------------------------------------------------
@@ -80,9 +81,13 @@ TerminalPty *pty_spawn_ex(const TerminalPtySpawnOpts *opts, int *out_errno);
  * Returns true and writes a NUL-terminated path into out_buf on success. */
 bool pty_child_cwd(const TerminalPty *pty, char *out_buf, size_t out_cap);
 
-/* Send TIOCSWINSZ to the PTY master so the kernel updates window size and
- * delivers SIGWINCH to the foreground process group.
+/* Send TIOCSWINSZ to the PTY master so the kernel updates window size
+ * (cells and optional pixel dimensions, clamped to 0..65535) and delivers
+ * SIGWINCH to the foreground process group.
  * Returns 0 on success, -1 on failure (with errno set). */
+int pty_resize_px(TerminalPty *pty, int cols, int rows, int px_w, int px_h);
+
+/* Backwards-compatible wrapper calling pty_resize_px(pty, cols, rows, 0, 0). */
 int pty_resize(TerminalPty *pty, int cols, int rows);
 
 /* Return the non-blocking PTY master file descriptor, or -1 if closed/NULL. */

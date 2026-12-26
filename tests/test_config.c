@@ -62,6 +62,7 @@ static void test_defaults(void)
     CHECK(cfg.osc52_write == true);
     CHECK(cfg.osc52_read == false);
     CHECK(cfg.shell_integration == true);
+    CHECK(cfg.cli_toolkit == true);
     CHECK(cfg.confirm_close_running == true);
     CHECK(cfg.bold_is_bright == false);
     CHECK(cfg.bell_visual == true);
@@ -431,6 +432,16 @@ static void test_booleans_strings_and_clamping(void)
     CHECK(cfg.desktop_notifications == true);
     CHECK(cfg.detect_urls == true);
     CHECK(cfg.color_emoji == true);
+
+    /* v0.7.0 flags: cli_toolkit */
+    CHECK(config_parse_string(&cfg, "cli_toolkit = false\n"));
+    CHECK(cfg.cli_toolkit == false);
+    CHECK(config_parse_string(&cfg, "cli_toolkit = 1\ncli_toolkit = maybe\n"));
+    CHECK(cfg.cli_toolkit == true);
+    CHECK(config_parse_string(&cfg, "cli_toolkit = no\ncli_toolkit = nope\n"));
+    CHECK(cfg.cli_toolkit == false);
+    CHECK(config_parse_string(&cfg, "cli_toolkit = YES\n"));
+    CHECK(cfg.cli_toolkit == true);
 }
 
 static void test_keybinds(void)
@@ -768,6 +779,7 @@ static void test_list_themes_and_effective_roundtrip(void)
         "osc52_write = false\n"
         "osc52_read = true\n"
         "shell_integration = false\n"
+        "cli_toolkit = false\n"
         "confirm_close_running = false\n"
         "desktop_notifications = false\n"
         "detect_urls = false\n"
@@ -824,6 +836,7 @@ static void test_list_themes_and_effective_roundtrip(void)
     CHECK(src.osc52_write == dst.osc52_write);
     CHECK(src.osc52_read == dst.osc52_read);
     CHECK(src.shell_integration == dst.shell_integration);
+    CHECK(src.cli_toolkit == dst.cli_toolkit);
     CHECK(src.confirm_close_running == dst.confirm_close_running);
     CHECK(src.desktop_notifications == dst.desktop_notifications);
     CHECK(src.detect_urls == dst.detect_urls);

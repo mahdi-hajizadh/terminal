@@ -710,8 +710,114 @@ static void build_braille(SpriteGeometry *g, uint32_t cp,
 }
 
 /* --------------------------------------------------------------------------
- * Powerline Triangles & Chevrons (U+E0B0..U+E0B3)
+ * Powerline Triangles, Chevrons & Rounded Pill Caps (U+E0B0..U+E0B7)
  * -------------------------------------------------------------------------- */
+
+static void emit_powerline_pill_filled(SpriteGeometry *g,
+                                       float x0, float y0,
+                                       float x1, float y1,
+                                       bool right_side)
+{
+    const float pi = 3.14159265358979323846f;
+    const int segs = 16; /* 16 triangles <= SPRITE_MAX_TRIS (32) */
+    float cw = x1 - x0;
+    float ch = y1 - y0;
+    float my = y0 + ch * 0.5f;
+    float ry = ch * 0.5f;
+    float anchor_x = right_side ? x0 : x1;
+    float dir = right_side ? 1.0f : -1.0f;
+
+    float prev_x = anchor_x;
+    float prev_y = y0;
+    for (int i = 1; i <= segs; i++) {
+        float px, py;
+        if (i == segs) {
+            px = anchor_x;
+            py = y1;
+        } else if (i == segs / 2) {
+            px = right_side ? x1 : x0;
+            py = my;
+        } else {
+            float a = -0.5f * pi + pi * ((float)i / (float)segs);
+            px = clampf(anchor_x + dir * cw * cosf(a), x0, x1);
+            py = clampf(my + ry * sinf(a), y0, y1);
+        }
+        push_tri(g, anchor_x, my, prev_x, prev_y, px, py, 255);
+        prev_x = px;
+        prev_y = py;
+    }
+}
+
+static void emit_powerline_pill_line(SpriteGeometry *g,
+                                     float x0, float y0,
+                                     float x1, float y1,
+                                     float thickness,
+                                     bool right_side)
+{
+    const float pi = 3.14159265358979323846f;
+    const int segs = 16; /* 16 quads = 32 triangles <= SPRITE_MAX_TRIS (32) */
+    float cw = x1 - x0;
+    float ch = y1 - y0;
+    float my = y0 + ch * 0.5f;
+    float half_t = thickness * 0.5f;
+    float rx_c = (cw > half_t) ? (cw - half_t) : 0.0f;
+    float ry_c = (ch * 0.5f > half_t) ? (ch * 0.5f - half_t) : 0.0f;
+    float anchor_x = right_side ? x0 : x1;
+    float dir = right_side ? 1.0f : -1.0f;
+
+    float prev_ix = 0.0f, prev_iy = 0.0f;
+    float prev_ox = 0.0f, prev_oy = 0.0f;
+
+    for (int i = 0; i <= segs; i++) {
+        float px, py, nx, ny;
+        if (i == 0) {
+            px = anchor_x;
+            py = my - ry_c;
+            nx = 0.0f;
+            ny = -1.0f;
+        } else if (i == segs) {
+            px = anchor_x;
+            py = my + ry_c;
+            nx = 0.0f;
+            ny = 1.0f;
+        } else if (i == segs / 2) {
+            px = anchor_x + dir * rx_c;
+            py = my;
+            nx = dir;
+            ny = 0.0f;
+        } else {
+            float a = -0.5f * pi + pi * ((float)i / (float)segs);
+            float ca = cosf(a);
+            float sa = sinf(a);
+            px = anchor_x + dir * rx_c * ca;
+            py = my + ry_c * sa;
+            /* Outward normal for ellipse (dir*rx_c*cos(a), ry_c*sin(a)) */
+            nx = dir * ry_c * ca;
+            ny = rx_c * sa;
+            float nlen = sqrtf(nx * nx + ny * ny);
+            if (nlen > 1e-5f) {
+                nx /= nlen;
+                ny /= nlen;
+            } else {
+                nx = dir;
+                ny = 0.0f;
+            }
+        }
+
+        float ox = clampf(px + nx * half_t, x0, x1);
+        float oy = clampf(py + ny * half_t, y0, y1);
+        float ix = clampf(px - nx * half_t, x0, x1);
+        float iy = clampf(py - ny * half_t, y0, y1);
+
+        if (i > 0) {
+            push_quad(g, prev_ix, prev_iy, prev_ox, prev_oy, ox, oy, ix, iy, 255);
+        }
+        prev_ix = ix;
+        prev_iy = iy;
+        prev_ox = ox;
+        prev_oy = oy;
+    }
+}
 
 static void build_powerline(SpriteGeometry *g, uint32_t cp,
                             float x0, float y0, float x1, float y1,
@@ -740,6 +846,18 @@ static void build_powerline(SpriteGeometry *g, uint32_t cp,
         push_segment_clamped(g, x1, y0, x0, my, light, x0, y0, x1, y1);
         push_segment_clamped(g, x0, my, x1, y1, light, x0, y0, x1, y1);
         break;
+    case 0xE0B4: /*  filled right half-circle pill */
+        emit_powerline_pill_filled(g, x0, y0, x1, y1, true);
+        break;
+    case 0xE0B5: /*  right curved thin line */
+        emit_powerline_pill_line(g, x0, y0, x1, y1, light, true);
+        break;
+    case 0xE0B6: /*  filled left half-circle pill */
+        emit_powerline_pill_filled(g, x0, y0, x1, y1, false);
+        break;
+    case 0xE0B7: /*  left curved thin line */
+        emit_powerline_pill_line(g, x0, y0, x1, y1, light, false);
+        break;
     default:
         break;
     }
@@ -754,7 +872,7 @@ bool sprite_is_supported(uint32_t codepoint)
     return (codepoint >= 0x2500u && codepoint <= 0x257Fu) ||
            (codepoint >= 0x2580u && codepoint <= 0x259Fu) ||
            (codepoint >= 0x2800u && codepoint <= 0x28FFu) ||
-           (codepoint >= 0xE0B0u && codepoint <= 0xE0B3u);
+           (codepoint >= 0xE0B0u && codepoint <= 0xE0B7u);
 }
 
 bool sprite_build_geometry(uint32_t cp,
@@ -790,7 +908,7 @@ bool sprite_build_geometry(uint32_t cp,
         build_block_element(out, cp, x0, y0, x1, y1);
     } else if (cp >= 0x2800u && cp <= 0x28FFu) {
         build_braille(out, cp, x0, y0, x1, y1);
-    } else if (cp >= 0xE0B0u && cp <= 0xE0B3u) {
+    } else if (cp >= 0xE0B0u && cp <= 0xE0B7u) {
         build_powerline(out, cp, x0, y0, x1, y1, scale);
     }
 

@@ -786,7 +786,7 @@ static void test_v02_protocol_and_modes(void)
     CHECK(strcmp(sink.reply_buf, "\x1b[>0;10;1c") == 0);
     sink.reply_len = 0;
     feed_str(t, "\x1b[>0q");
-    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.3.0\x1b\\") == 0);
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
 
     /* DECALN (ESC # 8) */
     feed_str(t, "\x1b[2;4r\x1b[3;5H\x1b#8");
@@ -1408,6 +1408,90 @@ static void test_v06_features(void)
     terminal_destroy(t);
 }
 
+static void test_v07_features(void)
+{
+    TestSink sink = {0};
+    Terminal *t = make_term(24, 6, 50, &sink);
+
+    /* 1. XTVERSION 0.7.0 */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[>0q");
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[>q");
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
+
+    /* 2. CSI 14 t & CSI 16 t default cell size (8 x 16) */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;16;8t") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[4;96;192t") == 0);
+
+    /* 3. Custom cell size (10 x 22) and after resize */
+    terminal_set_cell_size(t, 10, 22);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;22;10t") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[4;132;240t") == 0);
+
+    CHECK(terminal_resize(t, 80, 25));
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[4;550;800t") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;22;10t") == 0);
+
+    /* Survives DECSTR and RIS */
+    feed_str(t, "\x1b[!p\x1b" "c");
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;22;10t") == 0);
+
+    /* Extra params safely ignored */
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14;2t\x1b[16;2t");
+    CHECK(sink.reply_len == 0);
+
+    /* 4. Unset/invalid values fall back to 8 x 16; oversized clamp to 512 */
+    terminal_set_cell_size(NULL, 12, 24);
+    terminal_set_cell_size(t, 0, -5);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;16;8t") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[4;400;640t") == 0);
+
+    terminal_set_cell_size(t, 9999, 9999);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[16t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[6;512;512t") == 0);
+    sink.reply_len = 0;
+    sink.reply_buf[0] = '\0';
+    feed_str(t, "\x1b[14t");
+    CHECK(strcmp(sink.reply_buf, "\x1b[4;12800;40960t") == 0);
+
+    terminal_destroy(t);
+}
+
 int main(void)
 {
     setlocale(LC_CTYPE, "");
@@ -1425,6 +1509,7 @@ int main(void)
     test_v04_features();
     test_v05_features();
     test_v06_features();
+    test_v07_features();
 
     printf("test_screen: all tests passed\n");
     return 0;

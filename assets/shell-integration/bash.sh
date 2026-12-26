@@ -13,6 +13,21 @@ case "$-" in
 esac
 __TERMINAL_SHELL_INTEGRATION_LOADED=1
 
+# Load zero-config Modern CLI Toolkit BEFORE wrapping PROMPT_COMMAND/PS1/DEBUG
+# so Starship's prompt and our OSC 133/OSC 7 hooks compose cleanly.
+if [[ "${TERMINAL_CLI_TOOLKIT:-0}" == "1" ]]; then
+    __terminal_si_self="${BASH_SOURCE[0]:-$0}"
+    case "$__terminal_si_self" in
+        /*) __terminal_si_dir="${__terminal_si_self%/*}" ;;
+        */*) __terminal_si_dir="${PWD}/${__terminal_si_self%/*}" ;;
+        *) __terminal_si_dir="$PWD" ;;
+    esac
+    if [[ -r "${__terminal_si_dir}/cli-tools.sh" ]]; then
+        source "${__terminal_si_dir}/cli-tools.sh"
+    fi
+    unset __terminal_si_self __terminal_si_dir
+fi
+
 __terminal_si_executing=0
 __terminal_si_in_prompt=0
 __terminal_si_first_prompt=1
@@ -51,9 +66,11 @@ __terminal_si_emit_osc7() {
 
 # Runs FIRST in PROMPT_COMMAND to capture the user command's $? before any
 # user PROMPT_COMMAND entries run, and suppresses DEBUG trap OSC 133;C.
+# Returns the captured exit code so Starship and user hooks still see real $?.
 __terminal_si_precmd() {
     __terminal_si_last_rc=$?
     __terminal_si_in_prompt=1
+    return "$__terminal_si_last_rc"
 }
 
 # Runs LAST in PROMPT_COMMAND: emits OSC 133;D, OSC 7, and OSC 133;A, and

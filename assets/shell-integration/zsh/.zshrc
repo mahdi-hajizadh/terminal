@@ -24,6 +24,16 @@ if [[ ! -o interactive ]]; then
 fi
 __TERMINAL_SHELL_INTEGRATION_LOADED=1
 
+# Load zero-config Modern CLI Toolkit BEFORE registering OSC 133/OSC 7 hooks
+# so Starship updates PROMPT first and our precmd emits marks + OSC 133;B after.
+if [[ "${TERMINAL_CLI_TOOLKIT:-0}" == "1" ]]; then
+    __terminal_si_cli_tools="${${(%):-%x}:A:h}/../cli-tools.sh"
+    if [[ -r "$__terminal_si_cli_tools" ]]; then
+        source "$__terminal_si_cli_tools"
+    fi
+    unset __terminal_si_cli_tools
+fi
+
 __terminal_si_first_prompt=1
 
 # Percent-encode a path string without spawning subshells (LC_ALL=C byte-by-byte).

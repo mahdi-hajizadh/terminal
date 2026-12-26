@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -479,7 +480,7 @@ static void test_spawn_ex_working_dir_and_cwd(void)
     send_all(io, cmd);
 
     char needle[700];
-    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.6.0__", expected);
+    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.7.0__", expected);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
 
     /* Verify pty_child_cwd tracks cd changes live */
@@ -730,7 +731,7 @@ static void test_spawn_ex_exec_argv(void)
 
     char needle[768];
     snprintf(needle, sizeof(needle),
-             "__T=xterm-256color__C=truecolor__P=terminal__V=0.6.0__D=%s__",
+             "__T=xterm-256color__C=truecolor__P=terminal__V=0.7.0__D=%s__",
              expected_wd);
     out_len = 0;
     out[0] = '\0';
@@ -802,7 +803,7 @@ static void test_spawn_ex_fish_xdg_data_dirs(void)
     out[0] = '\0';
     char needle[1400];
     snprintf(needle, sizeof(needle),
-             "__XDG=%s:/usr/local/share:/usr/share__VER=0.6.0__",
+             "__XDG=%s:/usr/local/share:/usr/share__VER=0.7.0__",
              expected_fish_dir);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
     wait_for_eof(io, 5000);
@@ -820,7 +821,7 @@ static void test_spawn_ex_fish_xdg_data_dirs(void)
     out_len = 0;
     out[0] = '\0';
     snprintf(needle, sizeof(needle),
-             "__XDG=%s:/custom/data:/opt/share__VER=0.6.0__",
+             "__XDG=%s:/custom/data:/opt/share__VER=0.7.0__",
              expected_fish_dir);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
     wait_for_eof(io, 5000);
@@ -876,6 +877,105 @@ static void test_spawn_ex_fish_xdg_data_dirs(void)
     CHECK(rmdir(tmp_bin) == 0);
 }
 
+static void test_resize_px(void)
+{
+    int err = 0;
+    TerminalPty *pty = pty_spawn(80, 24, NULL, &err);
+    CHECK(pty != NULL);
+
+    CHECK(pty_resize_px(pty, 100, 30, 1000, 660) == 0);
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    CHECK(ioctl(pty_master_fd(pty), TIOCGWINSZ, &ws) == 0);
+    CHECK(ws.ws_col == 100 && ws.ws_row == 30);
+    CHECK(ws.ws_xpixel == 1000 && ws.ws_ypixel == 660);
+
+    /* Clamping: negative -> 0, > 65535 -> 65535 */
+    CHECK(pty_resize_px(pty, 80, 24, -42, 99999) == 0);
+    memset(&ws, 0, sizeof(ws));
+    CHECK(ioctl(pty_master_fd(pty), TIOCGWINSZ, &ws) == 0);
+    CHECK(ws.ws_col == 80 && ws.ws_row == 24);
+    CHECK(ws.ws_xpixel == 0 && ws.ws_ypixel == 65535);
+
+    /* Backwards-compatible pty_resize() sets pixel dims to 0 */
+    CHECK(pty_resize(pty, 90, 25) == 0);
+    memset(&ws, 0, sizeof(ws));
+    CHECK(ioctl(pty_master_fd(pty), TIOCGWINSZ, &ws) == 0);
+    CHECK(ws.ws_col == 90 && ws.ws_row == 25);
+    CHECK(ws.ws_xpixel == 0 && ws.ws_ypixel == 0);
+
+    CHECK(pty_resize_px(NULL, 80, 24, 640, 384) == -1 && errno == EBADF);
+
+    CHECK(pty_close_and_reap(pty, 500) != -1);
+    printf("PASS: test_resize_px\n");
+}
+
+static void test_spawn_ex_cli_toolkit(void)
+{
+    const char *orig_tk = getenv("TERMINAL_CLI_TOOLKIT");
+    char *saved_tk = (orig_tk != NULL) ? strdup(orig_tk) : NULL;
+
+    const char *env_argv[] = {
+        "/bin/sh", "-c",
+        "printf '__TK=%s__VER=%s__\\n' \"${TERMINAL_CLI_TOOLKIT:-UNSET}\" \"$TERM_PROGRAM_VERSION\"",
+        NULL
+    };
+
+    /* Case 1: cli_toolkit = true -> TERMINAL_CLI_TOOLKIT=1 */
+    CHECK(unsetenv("TERMINAL_CLI_TOOLKIT") == 0);
+    TerminalPtySpawnOpts opts = {
+        .cols = 80,
+        .rows = 24,
+        .shell_path = NULL,
+        .working_dir = NULL,
+        .shell_integration = false,
+        .integration_dir = NULL,
+        .exec_argv = env_argv,
+        .cli_toolkit = true,
+    };
+
+    int err = 0;
+    TerminalPty *pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    TerminalIoThread *io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    char out[4096];
+    size_t out_len = 0;
+    out[0] = '\0';
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len,
+                          "__TK=1__VER=0.7.0__", 5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    int status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Case 2: cli_toolkit = false strips inherited TERMINAL_CLI_TOOLKIT=1 */
+    CHECK(setenv("TERMINAL_CLI_TOOLKIT", "1", 1) == 0);
+    opts.cli_toolkit = false;
+    pty = pty_spawn_ex(&opts, &err);
+    CHECK(pty != NULL);
+    io = io_thread_start(pty_master_fd(pty), NULL, NULL);
+    CHECK(io != NULL);
+
+    out_len = 0;
+    out[0] = '\0';
+    CHECK(wait_for_substr(io, out, sizeof(out), &out_len,
+                          "__TK=UNSET__VER=0.7.0__", 5000, NULL));
+    wait_for_eof(io, 5000);
+    io_thread_stop_and_join(io);
+    status = pty_close_and_reap(pty, 1000);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    if (saved_tk != NULL) {
+        CHECK(setenv("TERMINAL_CLI_TOOLKIT", saved_tk, 1) == 0);
+        free(saved_tk);
+    } else {
+        unsetenv("TERMINAL_CLI_TOOLKIT");
+    }
+    printf("PASS: test_spawn_ex_cli_toolkit\n");
+}
+
 int main(void)
 {
     /* Match parent process policy: ignore SIGPIPE in parent, child resets it. */
@@ -886,6 +986,7 @@ int main(void)
     test_sigpipe_pipeline();
     test_ctrl_c_and_ctrl_d();
     test_resize();
+    test_resize_px();
     test_clean_shutdown_busy_child();
     test_heavy_output_backpressure();
     test_drop_if_full_rate_limit();
@@ -894,6 +995,7 @@ int main(void)
     test_spawn_ex_zsh_shell_integration();
     test_spawn_ex_exec_argv();
     test_spawn_ex_fish_xdg_data_dirs();
+    test_spawn_ex_cli_toolkit();
 
     /* NULL-safety smoke checks */
     io_thread_stop_and_join(NULL);

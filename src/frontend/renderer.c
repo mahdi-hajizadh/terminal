@@ -144,7 +144,7 @@ static bool cell_has_color_emoji(const TerminalCell *cell,
     if (!cell || !font || !cfg || !cfg->color_emoji || !font->emoji_face) {
         return false;
     }
-    if (sprite_is_supported(cell->codepoint)) {
+    if (sprite_is_supported(cell->codepoint) || font_is_nerd_pua(cell->codepoint)) {
         return false;
     }
     if (cell->combining[0] == 0xFE0Eu || cell->combining[1] == 0xFE0Eu) {
@@ -1075,7 +1075,8 @@ static void draw_pane(TermRenderState *rs,
                                 draw_w *= s;
                                 draw_h *= s;
                             }
-                            float gx = (w == 1 && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
+                            bool is_pua = font_is_nerd_pua(cell->codepoint);
+                            float gx = (w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
                             float gy = y + (cell_h - draw_h) * 0.5f;
                             push_glyph_quad(rs, &vcount, &icount, g, (SDL_FRect){ gx, gy, draw_w, draw_h }, fg);
                         }
@@ -1124,7 +1125,8 @@ static void draw_pane(TermRenderState *rs,
                             draw_w *= s;
                             draw_h *= s;
                         }
-                        float gx = (w == 1 && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
+                        bool is_pua = font_is_nerd_pua(cell->codepoint);
+                        float gx = (w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
                         float gy = y + (cell_h - draw_h) * 0.5f;
                         push_glyph_quad(rs, &vcount, &icount, g, (SDL_FRect){ gx, gy, draw_w, draw_h }, fg);
                     }

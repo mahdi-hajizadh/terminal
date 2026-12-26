@@ -216,6 +216,9 @@ void terminal_set_default_colors(Terminal *t,
                                  uint32_t bg_rgb,
                                  uint32_t cursor_rgb);
 void terminal_set_palette_color(Terminal *t, int index, uint32_t rgb);
+/* Sets cell pixel dimensions used for CSI 14 t / CSI 16 t replies.
+ * Values <= 0 fall back to the defaults (8 x 16); positive values clamp to 1..512. */
+void terminal_set_cell_size(Terminal *t, int cell_w_px, int cell_h_px);
 void terminal_clear_scrollback(Terminal *t);
 void terminal_reset(Terminal *t);
 const TerminalGraphics *terminal_graphics(const Terminal *t);

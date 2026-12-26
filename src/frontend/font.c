@@ -76,6 +76,51 @@ static bool file_readable(const char *path)
     return path != NULL && path[0] != '\0' && access(path, R_OK) == 0;
 }
 
+static bool find_nerd_font_path(char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+
+    char cand[1024];
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(cand, sizeof(cand), "%s/fonts/SymbolsNerdFontMono-Regular.ttf", xdg);
+        if (n > 0 && (size_t)n < sizeof(cand) && file_readable(cand)) {
+            snprintf(out, cap, "%s", cand);
+            return true;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        static const char *const kHomeRel[] = {
+            ".local/share/fonts/SymbolsNerdFontMono-Regular.ttf",
+            ".local/share/fonts/SymbolsNerdFont-Regular.ttf",
+        };
+        for (size_t i = 0; i < sizeof(kHomeRel) / sizeof(kHomeRel[0]); i++) {
+            int n = snprintf(cand, sizeof(cand), "%s/%s", home, kHomeRel[i]);
+            if (n > 0 && (size_t)n < sizeof(cand) && file_readable(cand)) {
+                snprintf(out, cap, "%s", cand);
+                return true;
+            }
+        }
+    }
+
+    static const char *const kSysPaths[] = {
+        "/usr/share/fonts/truetype/nerd-fonts/SymbolsNerdFontMono-Regular.ttf",
+        "/usr/local/share/fonts/SymbolsNerdFontMono-Regular.ttf",
+    };
+    for (size_t i = 0; i < sizeof(kSysPaths) / sizeof(kSysPaths[0]); i++) {
+        if (file_readable(kSysPaths[i])) {
+            snprintf(out, cap, "%s", kSysPaths[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
 static size_t encode_utf8(uint32_t cp, char out[4])
 {
     if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
@@ -443,6 +488,21 @@ static void attach_fallbacks(TTF_Font *face,
     }
     bool want_bold = (style & TERM_FONT_STYLE_BOLD) != 0;
     bool want_italic = (style & TERM_FONT_STYLE_ITALIC) != 0;
+
+    /* Attach Nerd Font Symbols first so PUA icons (U+E000..U+F8FF and
+     * U+F0000..U+FFFFD) resolve consistently without being shadowed by
+     * partial PUA coverage in general-purpose fallback fonts. */
+    char nerd_path[1024];
+    if (*count < max_count && find_nerd_font_path(nerd_path, sizeof(nerd_path))) {
+        TTF_Font *fb = TTF_OpenFont(nerd_path, (float)px_pt);
+        if (fb) {
+            if (TTF_AddFallbackFont(face, fb)) {
+                fbs[(*count)++] = fb;
+            } else {
+                TTF_CloseFont(fb);
+            }
+        }
+    }
 
     for (size_t i = 0; i < sizeof(kFallbackCandidates) / sizeof(kFallbackCandidates[0]); i++) {
         if (*count >= max_count) {
