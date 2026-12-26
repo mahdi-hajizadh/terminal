@@ -1080,6 +1080,28 @@ const TermEmojiEntry *font_get_emoji(TermFont *font,
         return NULL;
     }
 
+    /* Decode leading codepoint and verify NotoColorEmoji actually has a glyph
+     * so we never render an invisible .notdef square instead of falling back. */
+    uint32_t lead_cp = 0;
+    const unsigned char *u = (const unsigned char *)utf8;
+    if (u[0] < 0x80u) {
+        lead_cp = u[0];
+    } else if ((u[0] & 0xE0u) == 0xC0u && len >= 2) {
+        lead_cp = ((uint32_t)(u[0] & 0x1Fu) << 6) | (uint32_t)(u[1] & 0x3Fu);
+    } else if ((u[0] & 0xF0u) == 0xE0u && len >= 3) {
+        lead_cp = ((uint32_t)(u[0] & 0x0Fu) << 12) |
+                  ((uint32_t)(u[1] & 0x3Fu) << 6) |
+                  (uint32_t)(u[2] & 0x3Fu);
+    } else if ((u[0] & 0xF8u) == 0xF0u && len >= 4) {
+        lead_cp = ((uint32_t)(u[0] & 0x07u) << 18) |
+                  ((uint32_t)(u[1] & 0x3Fu) << 12) |
+                  ((uint32_t)(u[2] & 0x3Fu) << 6) |
+                  (uint32_t)(u[3] & 0x3Fu);
+    }
+    if (lead_cp == 0 || !TTF_FontHasGlyph(font->emoji_face, lead_cp)) {
+        return NULL;
+    }
+
     int px_pt = font->pixel_pt_size;
     uint64_t h = hash_emoji(utf8, len, px_pt);
     uint32_t idx = (uint32_t)(h & (TERM_EMOJI_CACHE_BUCKETS - 1u));

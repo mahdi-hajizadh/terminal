@@ -214,8 +214,10 @@ static inline bool font_is_nerd_pua(uint32_t cp)
 
 static inline bool font_is_emoji_codepoint(uint32_t cp)
 {
-    return (cp >= 0x1F000u && cp <= 0x1FAFFu) ||
-           (cp >= 0x2600u && cp <= 0x27BFu);
+    /* Default-emoji presentation supplementary blocks (U+1F000..U+1FAFF).
+     * Monochrome BMP symbols/dingbats (U+2600..U+27BF, e.g. ❯ U+276F, ✔, ✘)
+     * stay on the tinted text/fallback path unless paired with VS16 (U+FE0F). */
+    return cp >= 0x1F000u && cp <= 0x1FAFFu;
 }
 
 /* --------------------------------------------------------------------------
