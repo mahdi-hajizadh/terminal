@@ -4,12 +4,20 @@
 #include <stdio.h>
 #include <string.h>
 
-bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
+bool window_create_ex(TermWindow *win,
+                      const char *title,
+                      int init_w,
+                      int init_h,
+                      bool integrated_titlebar)
 {
     memset(win, 0, sizeof(*win));
 
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (!SDL_CreateWindowAndRenderer(title ? title : "terminal",
+    if (integrated_titlebar) {
+        flags |= SDL_WINDOW_BORDERLESS;
+    }
+    const char *eff_title = (title && title[0] != '\0') ? title : "Native Terminal";
+    if (!SDL_CreateWindowAndRenderer(eff_title,
                                     init_w > 0 ? init_w : TERM_CFG_DEFAULT_WINDOW_WIDTH,
                                     init_h > 0 ? init_h : TERM_CFG_DEFAULT_WINDOW_HEIGHT,
                                     flags,
@@ -27,11 +35,71 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
     win->cursor_ew_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
     win->cursor_ns_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
     win->cursor_kind = TERM_CURSOR_KIND_DEFAULT;
+    win->integrated_titlebar = integrated_titlebar;
+    snprintf(win->title, sizeof(win->title), "%s", eff_title);
 
     window_update_metrics(win);
     win->active = true;
     win->focused = true;
     return true;
+}
+
+bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
+{
+    return window_create_ex(win, title, init_w, init_h, false);
+}
+
+void window_set_hit_test(TermWindow *win, SDL_HitTest callback, void *user)
+{
+    if (!win || !win->window) {
+        return;
+    }
+    if (!SDL_SetWindowHitTest(win->window, callback, user)) {
+        fprintf(stderr, "terminal: SDL_SetWindowHitTest warning: %s\n", SDL_GetError());
+    }
+}
+
+float window_refresh_hz(const TermWindow *win)
+{
+    if (!win || !win->window) {
+        return 60.0f;
+    }
+    SDL_DisplayID disp = SDL_GetDisplayForWindow(win->window);
+    if (disp != 0) {
+        const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(disp);
+        if (mode && mode->refresh_rate >= 30.0f && mode->refresh_rate <= 1000.0f) {
+            return mode->refresh_rate;
+        }
+    }
+    return 60.0f;
+}
+
+bool window_is_maximized(const TermWindow *win)
+{
+    if (!win || !win->window) {
+        return false;
+    }
+    return (SDL_GetWindowFlags(win->window) & SDL_WINDOW_MAXIMIZED) != 0;
+}
+
+void window_toggle_maximize(TermWindow *win)
+{
+    if (!win || !win->window) {
+        return;
+    }
+    if (window_is_maximized(win)) {
+        (void)SDL_RestoreWindow(win->window);
+    } else {
+        (void)SDL_MaximizeWindow(win->window);
+    }
+}
+
+void window_minimize(TermWindow *win)
+{
+    if (!win || !win->window) {
+        return;
+    }
+    (void)SDL_MinimizeWindow(win->window);
 }
 
 void window_set_cursor_kind(TermWindow *win, TermCursorKind kind)
@@ -173,6 +241,7 @@ void window_set_title(TermWindow *win, const char *utf8_title)
         return;
     }
     const char *title = (utf8_title && utf8_title[0] != '\0') ? utf8_title : "Native Terminal";
+    snprintf(win->title, sizeof(win->title), "%s", title);
     (void)SDL_SetWindowTitle(win->window, title);
 }
 

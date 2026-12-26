@@ -268,7 +268,7 @@ static void test_print_helpers(void)
     CHECK(fp != NULL);
     cli_print_version(fp);
     CHECK(fclose(fp) == 0);
-    CHECK(strstr(buf, "terminal 0.7.0") != NULL);
+    CHECK(strstr(buf, "terminal 0.8.0") != NULL);
 
     memset(buf, 0, sizeof(buf));
     fp = fmemopen(buf, sizeof(buf) - 1, "w");

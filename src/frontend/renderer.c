@@ -97,9 +97,38 @@ static SDL_Color contrast_text_for(SDL_Color bg)
     return (SDL_Color){ 0xF5, 0xF7, 0xFA, 0xFF };
 }
 
+static bool is_dark_color(SDL_Color c)
+{
+    unsigned lum = (unsigned)c.r * 299u + (unsigned)c.g * 587u + (unsigned)c.b * 114u;
+    return lum < 140000u;
+}
+
 static bool colors_equal(SDL_Color a, SDL_Color b)
 {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+static const TerminalLine *line_at_view_row(const Terminal *term, int sb_count, int sb_off, int row)
+{
+    if (!term) return NULL;
+    if (row < 0) {
+        int fetch_sb = sb_off - row;
+        if (fetch_sb > sb_count) return NULL;
+        return terminal_get_line(term, fetch_sb, 0);
+    }
+    return terminal_get_line(term, sb_off, row);
+}
+
+static void draw_cursor_glow_rect(SDL_Renderer *r, SDL_FRect rect, float radius, SDL_Color cur_bg, float scale)
+{
+    float e1 = 2.5f * scale;
+    float e2 = 5.0f * scale;
+    SDL_FRect g2 = { rect.x - e2, rect.y - e2, rect.w + 2.0f * e2, rect.h + 2.0f * e2 };
+    SDL_FRect g1 = { rect.x - e1, rect.y - e1, rect.w + 2.0f * e1, rect.h + 2.0f * e1 };
+    SDL_Color c2 = { cur_bg.r, cur_bg.g, cur_bg.b, 0x12 };
+    SDL_Color c1 = { cur_bg.r, cur_bg.g, cur_bg.b, 0x24 };
+    ui_draw_rounded_rect(r, g2, radius + 4.0f * scale, c2);
+    ui_draw_rounded_rect(r, g1, radius + 2.0f * scale, c1);
 }
 
 static void ordered_selection(const TermSelection *sel, int *r0, int *c0, int *r1, int *c1)
@@ -725,6 +754,37 @@ static void collect_active_tab_panes(const TermLayoutNode *node,
     collect_active_tab_panes(node->b, out, max_count, count);
 }
 
+bool renderer_any_animation_active(TermWorkspace *ws,
+                                   const TerminalAppConfig *cfg,
+                                   const TermToast *toast,
+                                   Uint64 now_ms)
+{
+    (void)cfg;
+    if (toast && toast->active) {
+        return true;
+    }
+    const TermTab *tab = workspace_active_tab_const(ws);
+    if (!tab || !tab->root) return false;
+    TermPane *panes[TERM_MAX_TOTAL_PANES];
+    size_t count = 0;
+    if (tab->zoomed_pane && tab->pane_count > 1) {
+        panes[count++] = tab->zoomed_pane;
+    } else {
+        collect_active_tab_panes(tab->root, panes, TERM_MAX_TOTAL_PANES, &count);
+    }
+    for (size_t i = 0; i < count; i++) {
+        const TermPane *p = panes[i];
+        if (p->smooth_scroll.active || p->smooth_cursor.active) return true;
+        if (p->bell_flashing && now_ms < p->bell_flash_until_ms) return true;
+        if (p->term) {
+            uint8_t pstate = TERM_PROGRESS_NONE, ppct = 0;
+            terminal_progress(p->term, &pstate, &ppct);
+            if (pstate == TERM_PROGRESS_INDETERMINATE) return true;
+        }
+    }
+    return false;
+}
+
 int renderer_next_timeout_ms(const TermRenderState *rs,
                              TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
@@ -840,6 +900,9 @@ bool renderer_needs_draw(const TermRenderState *rs,
     for (size_t i = 0; i < count; i++) {
         TermPane *p = panes[i];
         if (p->px_rect.w <= 0 || p->px_rect.h <= 0) continue;
+        if (p->smooth_scroll.active || p->smooth_cursor.active) {
+            return true;
+        }
         if (p->bell_flashing && now_ms >= p->bell_flash_until_ms) {
             return true;
         }
@@ -891,6 +954,10 @@ static void draw_pane(TermRenderState *rs,
     int sb_off = pane->scrollback_offset;
     if (sb_off < 0) sb_off = 0;
     if (sb_off > sb_count) sb_off = sb_count;
+    float sub_y = (cfg->smooth_scroll && sb_off >= 0 && sb_off <= sb_count) ? pane->scroll_sub_y : 0.0f;
+    if (sub_y < 0.0f) sub_y = 0.0f;
+    float shift_y = floorf(sub_y);
+    int start_row = (sub_y > 0.5f && sb_off < sb_count) ? -1 : 0;
 
     bool has_sel = pane->sel.has_selection;
     bool sel_rect = pane->sel.rectangular;
@@ -901,7 +968,7 @@ static void draw_pane(TermRenderState *rs,
     int pad_x = (int)lroundf((float)cfg->padding_x * scale);
     int pad_y = (int)lroundf((float)cfg->padding_y * scale);
     float origin_x = (float)(rect.x + pad_x);
-    float origin_y = (float)(rect.y + pad_y);
+    float origin_y = (float)(rect.y + pad_y) + shift_y;
     float cell_w = (float)font->cell_w;
     float cell_h = (float)font->cell_h;
     float line_h = roundf(scale);
@@ -919,42 +986,67 @@ static void draw_pane(TermRenderState *rs,
     SDL_SetRenderDrawColor(r, def_bg.r, def_bg.g, def_bg.b, def_bg.a);
     SDL_RenderFillRect(r, &pane_frect);
 
-    bool show_cursor = (sb_off == 0) && scr->cursor_visible && is_active;
-    bool cur_blink = cursor_style_blinks(scr->cursor_style, cfg);
-    if (cur_blink && !rs->blink_visible) show_cursor = false;
+    /* Subtle top ambient depth gradient (3.5% accent tint fading to 0% over 64px) */
+    {
+        SDL_Color accent_rgb = term_cfg_color(cfg->accent, 9);
+        SDL_Color accent_zero = { accent_rgb.r, accent_rgb.g, accent_rgb.b, 0 };
+        float grad_h = 64.0f * scale;
+        if (grad_h > (float)rect.h) grad_h = (float)rect.h;
+        ui_draw_vertical_gradient(r,
+                                  (SDL_FRect){ (float)rect.x, (float)rect.y, (float)rect.w, grad_h },
+                                  accent_rgb, accent_zero);
+    }
+
     int cur_shape = effective_cursor_shape(scr->cursor_style, cfg);
     int cur_r = scr->cursor_row;
     int cur_c = scr->cursor_col;
 
+    /* Compute smooth cursor target & visual column on cursor row */
+    int target_cur_vis_col = cur_c;
+    bool target_cursor_on_shaped = false;
+    if (sb_off == 0 && cur_r >= 0 && cur_r < scr->rows && cur_c >= 0 && cur_c < scr->columns) {
+        const TerminalLine *cline = terminal_get_line(pane->term, 0, cur_r);
+        if (cline && cline->cells && (cfg->bidi_enabled || cfg->ligatures)) {
+            if (bidi_analyze_line_ex(cline->cells, scr->columns, cfg->bidi_enabled, cfg->ligatures, &rs->bidi_scratch)) {
+                if (rs->bidi_scratch.has_bidi) {
+                    target_cur_vis_col = bidi_logical_to_visual(&rs->bidi_scratch, cur_c);
+                }
+                for (int ri = 0; ri < rs->bidi_scratch.run_count; ri++) {
+                    const BidiRun *run = &rs->bidi_scratch.runs[ri];
+                    if (run->needs_shaping &&
+                        target_cur_vis_col >= run->vis_start &&
+                        target_cur_vis_col < run->vis_start + run->vis_len) {
+                        target_cursor_on_shaped = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (sb_off == 0 && scr->cursor_visible && is_active) {
+        float cur_tx = (float)target_cur_vis_col * cell_w;
+        float cur_ty = (float)cur_r * cell_h;
+        bool snap = !cfg->smooth_cursor || !pane->smooth_cursor.initialized;
+        motion_cursor_set_target(&pane->smooth_cursor, cur_tx, cur_ty, snap);
+    }
+    bool cursor_gliding = cfg->smooth_cursor && pane->smooth_cursor.active;
+    bool show_cursor = (sb_off == 0) && scr->cursor_visible && is_active;
+    bool cur_blink = cursor_style_blinks(scr->cursor_style, cfg);
+    if (cur_blink && !rs->blink_visible && !cursor_gliding) show_cursor = false;
+
     /* Pass 1: Collect & batch all cell backgrounds */
     size_t bg_count = 0;
-    for (int row = 0; row < scr->rows; row++) {
-        const TerminalLine *line = terminal_get_line(pane->term, sb_off, row);
+    for (int row = start_row; row < scr->rows; row++) {
+        const TerminalLine *line = line_at_view_row(pane->term, sb_count, sb_off, row);
         if (!line || !line->cells) continue;
         int abs_row = (sb_count - sb_off) + row;
         float y = origin_y + (float)row * cell_h;
 
-        bool use_layout = false;
         bool has_bidi = false;
         if (cfg->bidi_enabled || cfg->ligatures) {
             if (bidi_analyze_line_ex(line->cells, scr->columns, cfg->bidi_enabled, cfg->ligatures, &rs->bidi_scratch)) {
-                use_layout = true;
                 has_bidi = rs->bidi_scratch.has_bidi;
-            }
-        }
-
-        int cur_vis_col = cur_c;
-        bool cursor_on_shaped = false;
-        if (use_layout && row == cur_r && cur_c >= 0 && cur_c < scr->columns) {
-            cur_vis_col = has_bidi ? bidi_logical_to_visual(&rs->bidi_scratch, cur_c) : cur_c;
-            for (int ri = 0; ri < rs->bidi_scratch.run_count; ri++) {
-                const BidiRun *run = &rs->bidi_scratch.runs[ri];
-                if (run->needs_shaping &&
-                    cur_vis_col >= run->vis_start &&
-                    cur_vis_col < run->vis_start + run->vis_len) {
-                    cursor_on_shaped = true;
-                    break;
-                }
             }
         }
 
@@ -974,10 +1066,6 @@ static void draw_pane(TermRenderState *rs,
 
             if (cell_selected(has_sel, sel_rect, sr0, sc0, sr1, sc1, abs_row, log)) {
                 bg = sel_bg;
-            }
-            if (show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
-                !cursor_on_shaped && row == cur_r && vis == cur_vis_col) {
-                bg = cur_bg;
             }
 
             bool is_default = colors_equal(bg, def_bg);
@@ -1000,6 +1088,21 @@ static void draw_pane(TermRenderState *rs,
     }
     flush_bg_rects(r, rs, bg_count);
 
+    /* Settled rounded block cursor + soft glow drawn before glyphs for razor-sharp inverted text */
+    bool draw_settled_block_under = show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
+                                    !target_cursor_on_shaped && !cursor_gliding;
+    if (draw_settled_block_under) {
+        SDL_FRect cr = {
+            origin_x + pane->smooth_cursor.x,
+            origin_y + pane->smooth_cursor.y,
+            cell_w,
+            cell_h
+        };
+        float rad = 3.0f * scale;
+        draw_cursor_glow_rect(r, cr, rad, cur_bg, scale);
+        ui_draw_rounded_rect(r, cr, rad, cur_bg);
+    }
+
     /* Kitty Graphics background layer (z < 0) */
     draw_gfx_layer(rs, r, pane, sb_count, sb_off, origin_x, origin_y, cell_w, cell_h, false);
 
@@ -1011,8 +1114,8 @@ static void draw_pane(TermRenderState *rs,
         icount = 0;
         bool restarted = false;
 
-        for (int row = 0; row < scr->rows && !restarted; row++) {
-            const TerminalLine *line = terminal_get_line(pane->term, sb_off, row);
+        for (int row = start_row; row < scr->rows && !restarted; row++) {
+            const TerminalLine *line = line_at_view_row(pane->term, sb_count, sb_off, row);
             if (!line || !line->cells) continue;
             float y = origin_y + (float)row * cell_h;
 
@@ -1045,7 +1148,7 @@ static void draw_pane(TermRenderState *rs,
                         bool italic = (cell->attributes & TERM_ATTR_ITALIC) != 0;
                         bool dim = (cell->attributes & TERM_ATTR_DIM) != 0;
                         bool inv = (cell->attributes & TERM_ATTR_INVERSE) != 0;
-                        bool on_cursor = show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
+                        bool on_cursor = draw_settled_block_under &&
                                          row == cur_r && vis == cur_vis_col;
 
                         SDL_Color cell_bg = inv ? resolve_color_ex(cfg, cell->foreground, true, bold, rev_screen)
@@ -1095,7 +1198,7 @@ static void draw_pane(TermRenderState *rs,
                     bool italic = (cell->attributes & TERM_ATTR_ITALIC) != 0;
                     bool dim = (cell->attributes & TERM_ATTR_DIM) != 0;
                     bool inv = (cell->attributes & TERM_ATTR_INVERSE) != 0;
-                    bool on_cursor = show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
+                    bool on_cursor = draw_settled_block_under &&
                                      row == cur_r && col == cur_c;
 
                     SDL_Color cell_bg = inv ? resolve_color_ex(cfg, cell->foreground, true, bold, rev_screen)
@@ -1140,9 +1243,9 @@ static void draw_pane(TermRenderState *rs,
         (void)SDL_RenderGeometry(r, font->atlas, rs->glyph_verts, (int)vcount, rs->glyph_indices, (int)icount);
     }
 
-    /* Pass 3 & 4: Shaped runs, sprites, underlines, strikethrough, cursor overlay */
-    for (int row = 0; row < scr->rows; row++) {
-        const TerminalLine *line = terminal_get_line(pane->term, sb_off, row);
+    /* Pass 3 & 4: Shaped runs, sprites, underlines, strikethrough */
+    for (int row = start_row; row < scr->rows; row++) {
+        const TerminalLine *line = line_at_view_row(pane->term, sb_count, sb_off, row);
         if (!line || !line->cells) continue;
         float y = origin_y + (float)row * cell_h;
 
@@ -1155,20 +1258,9 @@ static void draw_pane(TermRenderState *rs,
             }
         }
 
-        int cur_vis_col = cur_c;
-        bool cursor_on_shaped = false;
-        if (use_layout && row == cur_r && cur_c >= 0 && cur_c < scr->columns) {
-            cur_vis_col = has_bidi ? bidi_logical_to_visual(&rs->bidi_scratch, cur_c) : cur_c;
-            for (int ri = 0; ri < rs->bidi_scratch.run_count; ri++) {
-                const BidiRun *run = &rs->bidi_scratch.runs[ri];
-                if (run->needs_shaping &&
-                    cur_vis_col >= run->vis_start &&
-                    cur_vis_col < run->vis_start + run->vis_len) {
-                    cursor_on_shaped = true;
-                    break;
-                }
-            }
-        }
+        int cur_vis_col = (has_bidi && row == cur_r && cur_c >= 0 && cur_c < scr->columns)
+                              ? bidi_logical_to_visual(&rs->bidi_scratch, cur_c)
+                              : cur_c;
 
         if (use_layout) {
             for (int ri = 0; ri < rs->bidi_scratch.run_count; ri++) {
@@ -1241,8 +1333,8 @@ static void draw_pane(TermRenderState *rs,
             bool inv = (cell->attributes & TERM_ATTR_INVERSE) != 0;
             bool strike = (cell->attributes & TERM_ATTR_STRIKETHROUGH) != 0;
             bool hidden = (cell->attributes & TERM_ATTR_HIDDEN) != 0;
-            bool on_cursor = show_cursor && cur_shape == TERM_CFG_CURSOR_BLOCK &&
-                             !cursor_on_shaped && row == cur_r && vis == cur_vis_col;
+            bool on_cursor = draw_settled_block_under &&
+                             row == cur_r && vis == cur_vis_col;
 
             SDL_Color cell_bg = inv ? resolve_color_ex(cfg, cell->foreground, true, bold, rev_screen)
                                     : resolve_color_ex(cfg, cell->background, false, false, rev_screen);
@@ -1336,39 +1428,36 @@ static void draw_pane(TermRenderState *rs,
                 SDL_RenderFillRect(r, &srect);
             }
         }
+    }
 
-        if (show_cursor && row == cur_r) {
-            float cx = origin_x + (float)cur_vis_col * cell_w;
-            if (cur_shape == TERM_CFG_CURSOR_BLOCK && cursor_on_shaped) {
-                SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-                SDL_SetRenderDrawColor(r, cur_bg.r, cur_bg.g, cur_bg.b, 0x55);
-                SDL_FRect cr = { cx, y, cell_w, cell_h };
-                SDL_RenderFillRect(r, &cr);
-                SDL_SetRenderDrawColor(r, cur_bg.r, cur_bg.g, cur_bg.b, 0xE0);
-                float bw = roundf(scale);
-                if (bw < 1.0f) bw = 1.0f;
-                SDL_FRect top = { cx, y, cell_w, bw };
-                SDL_FRect bot = { cx, y + cell_h - bw, cell_w, bw };
-                SDL_FRect lft = { cx, y, bw, cell_h };
-                SDL_FRect rgt = { cx + cell_w - bw, y, bw, cell_h };
-                SDL_RenderFillRect(r, &top);
-                SDL_RenderFillRect(r, &bot);
-                SDL_RenderFillRect(r, &lft);
-                SDL_RenderFillRect(r, &rgt);
-                SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
-            } else if (cur_shape == TERM_CFG_CURSOR_UNDERLINE) {
-                SDL_SetRenderDrawColor(r, cur_bg.r, cur_bg.g, cur_bg.b, 0xFF);
-                float h = roundf(2.0f * scale);
-                if (h < 2.0f) h = 2.0f;
-                SDL_FRect cr = { cx, y + cell_h - h, cell_w, h };
-                SDL_RenderFillRect(r, &cr);
-            } else if (cur_shape == TERM_CFG_CURSOR_BAR) {
-                SDL_SetRenderDrawColor(r, cur_bg.r, cur_bg.g, cur_bg.b, 0xFF);
-                float w = roundf(2.0f * scale);
-                if (w < 2.0f) w = 2.0f;
-                SDL_FRect cr = { cx, y, w, cell_h };
-                SDL_RenderFillRect(r, &cr);
-            }
+    /* Smooth gliding / shaped / bar / underline rounded cursor with soft 2-layer glow */
+    if (show_cursor && !draw_settled_block_under) {
+        float cx = origin_x + pane->smooth_cursor.x;
+        float cy = origin_y + pane->smooth_cursor.y;
+        if (cur_shape == TERM_CFG_CURSOR_BLOCK) {
+            SDL_FRect cr = { cx, cy, cell_w, cell_h };
+            float rad = 3.0f * scale;
+            draw_cursor_glow_rect(r, cr, rad, cur_bg, scale);
+            SDL_Color fill = { cur_bg.r, cur_bg.g, cur_bg.b, cursor_gliding ? 0x6E : 0x55 };
+            SDL_Color edge = { cur_bg.r, cur_bg.g, cur_bg.b, 0xE8 };
+            float bw = roundf(scale);
+            if (bw < 1.0f) bw = 1.0f;
+            ui_draw_rounded_rect(r, cr, rad, fill);
+            ui_draw_rounded_border(r, cr, rad, bw, edge);
+        } else if (cur_shape == TERM_CFG_CURSOR_UNDERLINE) {
+            float h = roundf(2.5f * scale);
+            if (h < 2.0f) h = 2.0f;
+            SDL_FRect cr = { cx, cy + cell_h - h, cell_w, h };
+            float rad = 1.5f * scale;
+            draw_cursor_glow_rect(r, cr, rad, cur_bg, scale);
+            ui_draw_rounded_rect(r, cr, rad, cur_bg);
+        } else if (cur_shape == TERM_CFG_CURSOR_BAR) {
+            float w = roundf(2.5f * scale);
+            if (w < 2.0f) w = 2.0f;
+            SDL_FRect cr = { cx, cy, w, cell_h };
+            float rad = 1.5f * scale;
+            draw_cursor_glow_rect(r, cr, rad, cur_bg, scale);
+            ui_draw_rounded_rect(r, cr, rad, cur_bg);
         }
     }
 
@@ -1431,23 +1520,51 @@ static void draw_pane(TermRenderState *rs,
         }
     }
 
-    /* Scrollback indicator bar */
-    if (sb_count > 0 && sb_off > 0) {
-        float track_h = (float)rect.h;
-        float total_lines = (float)(sb_count + scr->rows);
-        float thumb_h = track_h * ((float)scr->rows / total_lines);
-        float min_thumb = 20.0f * scale;
-        if (thumb_h < min_thumb) thumb_h = min_thumb;
-        float frac = (float)(sb_count - sb_off) / (float)sb_count;
-        float thumb_y = (float)rect.y + frac * (track_h - thumb_h);
-        float thumb_w = 4.0f * scale;
-        if (thumb_w < 3.0f) thumb_w = 3.0f;
-        SDL_Color accent = term_cfg_color(cfg->pane_border, 0xC0);
-        SDL_FRect bar = { (float)(rect.x + rect.w) - thumb_w - 2.0f, thumb_y, thumb_w, thumb_h };
+    /* Gentle dim veil over inactive split panes so the focused pane pops */
+    if (is_split && !is_active && cfg->inactive_pane_dim > 0.001f) {
+        int a_int = (int)lroundf(cfg->inactive_pane_dim * 255.0f);
+        if (a_int < 0) a_int = 0;
+        if (a_int > 255) a_int = 255;
         SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(r, accent.r, accent.g, accent.b, accent.a);
-        SDL_RenderFillRect(r, &bar);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, (uint8_t)a_int);
+        SDL_RenderFillRect(r, &pane_frect);
         SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    }
+
+    /* Sleek 6px-wide macOS floating pill overlay scrollbar */
+    if (sb_count > 0) {
+        float sb_alpha = cfg->smooth_scroll ? pane->smooth_scroll.scrollbar_alpha : (sb_off > 0 ? 1.0f : 0.0f);
+        if (sb_alpha > 0.01f) {
+            if (sb_alpha > 1.0f) sb_alpha = 1.0f;
+            float inset = 4.0f * scale;
+            float track_h = (float)rect.h - 2.0f * inset;
+            if (track_h > 8.0f) {
+                float total_lines = (float)(sb_count + scr->rows);
+                float thumb_h = track_h * ((float)scr->rows / total_lines);
+                float min_thumb = 24.0f * scale;
+                if (thumb_h < min_thumb) thumb_h = min_thumb;
+                if (thumb_h > track_h) thumb_h = track_h;
+                float max_px = (float)sb_count * cell_h;
+                float px_pos = cfg->smooth_scroll ? pane->smooth_scroll.px_cur : ((float)sb_off * cell_h);
+                if (px_pos < 0.0f) px_pos = 0.0f;
+                if (px_pos > max_px) px_pos = max_px;
+                float frac = (max_px > 0.0f) ? ((max_px - px_pos) / max_px) : 1.0f;
+                float thumb_y = (float)rect.y + inset + frac * (track_h - thumb_h);
+                float thumb_w = 6.0f * scale;
+                if (thumb_w < 5.0f) thumb_w = 5.0f;
+                SDL_FRect bar = {
+                    (float)(rect.x + rect.w) - thumb_w - inset,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h
+                };
+                uint8_t base_a = (uint8_t)lroundf(sb_alpha * 184.0f);
+                SDL_Color pill_col = is_dark_color(def_bg)
+                                         ? (SDL_Color){ 235, 240, 248, base_a }
+                                         : (SDL_Color){ 32, 36, 44, base_a };
+                ui_draw_rounded_rect(r, bar, thumb_w * 0.5f, pill_col);
+            }
+        }
     }
 
     (void)SDL_SetRenderClipRect(r, NULL);
@@ -1515,7 +1632,84 @@ static void draw_close_icon(SDL_Renderer *r, SDL_Rect box, SDL_Color col, float 
     }
 }
 
+static void draw_shaped_text_centered(SDL_Renderer *r,
+                                      TermFont *font,
+                                      const char *text,
+                                      uint8_t style,
+                                      float bounds_x,
+                                      float bounds_w,
+                                      float full_w,
+                                      float y,
+                                      float max_h,
+                                      SDL_Color color)
+{
+    if (!text || text[0] == '\0' || !font || bounds_w <= 4.0f) return;
+    size_t len = strlen(text);
+    bool rtl = utf8_has_arabic_rtl(text, len);
+    const TermRunEntry *re = font_get_shaped_run(font, text, len, style, rtl);
+    if (!re || re->empty || !re->texture) return;
+
+    float draw_w = (float)re->tex_w;
+    float draw_h = (float)re->tex_h;
+    if (max_h > 4.0f && draw_h > max_h) {
+        float s = max_h / draw_h;
+        draw_w *= s;
+        draw_h *= s;
+    }
+    float gx = (full_w - draw_w) * 0.5f;
+    if (gx < bounds_x) gx = bounds_x;
+    if (gx + draw_w > bounds_x + bounds_w) gx = bounds_x + (bounds_w - draw_w) * 0.5f;
+    if (gx < bounds_x) gx = bounds_x;
+    float gy = y + (max_h - draw_h) * 0.5f;
+    SDL_Rect clip = { (int)floorf(bounds_x), (int)floorf(y), (int)ceilf(bounds_w), (int)ceilf(max_h) };
+    if (clip.w <= 0 || clip.h <= 0) return;
+
+    (void)SDL_SetRenderClipRect(r, &clip);
+    SDL_FRect dst = { gx, gy, draw_w, draw_h };
+    SDL_SetTextureColorMod(re->texture, color.r, color.g, color.b);
+    SDL_SetTextureAlphaMod(re->texture, color.a);
+    SDL_RenderTexture(r, re->texture, NULL, &dst);
+    SDL_SetTextureAlphaMod(re->texture, 255);
+    (void)SDL_SetRenderClipRect(r, NULL);
+}
+
+static void draw_traffic_light_symbol(SDL_Renderer *r,
+                                      int idx,
+                                      float cx,
+                                      float cy,
+                                      float radius,
+                                      SDL_Color col,
+                                      float scale)
+{
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
+    float arm = radius * 0.52f;
+    if (idx == TERM_TL_CLOSE) {
+        int passes = scale >= 1.4f ? 2 : 1;
+        for (int d = 0; d < passes; d++) {
+            float off = (float)d * 0.6f - (passes > 1 ? 0.3f : 0.0f);
+            (void)SDL_RenderLine(r, cx - arm + off, cy - arm, cx + arm + off, cy + arm);
+            (void)SDL_RenderLine(r, cx + arm + off, cy - arm, cx - arm + off, cy + arm);
+        }
+    } else if (idx == TERM_TL_MINIMIZE) {
+        float thick = roundf(1.3f * scale);
+        if (thick < 1.2f) thick = 1.2f;
+        SDL_FRect hbar = { cx - arm * 1.15f, cy - thick * 0.5f, arm * 2.3f, thick };
+        SDL_RenderFillRect(r, &hbar);
+    } else if (idx == TERM_TL_MAXIMIZE) {
+        float thick = roundf(1.3f * scale);
+        if (thick < 1.2f) thick = 1.2f;
+        float a = arm * 1.1f;
+        SDL_FRect hbar = { cx - a, cy - thick * 0.5f, a * 2.0f, thick };
+        SDL_FRect vbar = { cx - thick * 0.5f, cy - a, thick, a * 2.0f };
+        SDL_RenderFillRect(r, &hbar);
+        SDL_RenderFillRect(r, &vbar);
+    }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
 static void draw_tab_bar(SDL_Renderer *r,
+                         const TermWindow *win,
                          TermFont *font,
                          const TermWorkspace *ws,
                          const TerminalAppConfig *cfg,
@@ -1527,7 +1721,7 @@ static void draw_tab_bar(SDL_Renderer *r,
     if (tab_bar_h <= 0 || ws->tab_count <= 0) return;
 
     TermTabBarLayout lay;
-    workspace_tab_bar_layout(ws, px_w, tab_bar_h, scale, &lay);
+    workspace_tab_bar_layout_ex(ws, cfg, px_w, tab_bar_h, scale, &lay);
 
     SDL_Color bar_bg = term_cfg_color(cfg->tab_bg, 0xFF);
     SDL_Color act_bg = term_cfg_color(cfg->tab_active_bg, 0xFF);
@@ -1535,19 +1729,168 @@ static void draw_tab_bar(SDL_Renderer *r,
     SDL_Color fg_col = term_cfg_color(cfg->fg, 0xFF);
     SDL_Color sep_col = term_cfg_color(cfg->pane_border, 0xFF);
     SDL_Color dim_fg = dim_color(fg_col, bar_bg);
+    bool dark = is_dark_color(bar_bg);
 
     SDL_FRect bar = { 0.0f, 0.0f, (float)px_w, (float)tab_bar_h };
     SDL_SetRenderDrawColor(r, bar_bg.r, bar_bg.g, bar_bg.b, 0xFF);
     SDL_RenderFillRect(r, &bar);
 
+    int hover_close = overlays ? overlays->hover_tab_close_idx : -1;
+    int hover_tab = overlays ? overlays->hover_tab_idx : -1;
+    bool hover_plus = overlays && overlays->hover_tab_plus;
+    bool hover_tl_group = overlays && overlays->hover_tl_group;
+    bool dragging = overlays && overlays->tab_drag_active;
+    int drag_idx = overlays ? overlays->dragging_tab_idx : -1;
+
+    if (lay.integrated) {
+        bool focused = !win || win->focused;
+        float tl_rad = 6.0f * scale;
+        static const SDL_Color kTlActive[3] = {
+            { 0xFF, 0x5F, 0x56, 0xFF },
+            { 0xFF, 0xBD, 0x2E, 0xFF },
+            { 0x27, 0xC9, 0x3F, 0xFF }
+        };
+        static const SDL_Color kTlSym[3] = {
+            { 0x4D, 0x09, 0x05, 0xD8 },
+            { 0x5A, 0x38, 0x00, 0xD8 },
+            { 0x08, 0x42, 0x12, 0xD8 }
+        };
+        SDL_Color tl_muted = dark
+                                 ? (SDL_Color){ 0x55, 0x58, 0x60, 0xFF }
+                                 : (SDL_Color){ 0xC8, 0xCA, 0xCE, 0xFF };
+        SDL_Color tl_ring = dark
+                                ? (SDL_Color){ 0x00, 0x00, 0x00, 0x38 }
+                                : (SDL_Color){ 0x00, 0x00, 0x00, 0x24 };
+
+        for (int i = 0; i < 3; i++) {
+            SDL_Rect tr = lay.tl_rects[i];
+            float cx = (float)tr.x + (float)tr.w * 0.5f;
+            float cy = (float)tr.y + (float)tr.h * 0.5f;
+            SDL_Color fill = (focused || hover_tl_group) ? kTlActive[i] : tl_muted;
+            ui_draw_circle(r, cx, cy, tl_rad + 0.7f * scale, tl_ring);
+            ui_draw_circle(r, cx, cy, tl_rad, fill);
+            if (hover_tl_group) {
+                draw_traffic_light_symbol(r, i, cx, cy, tl_rad, kTlSym[i], scale);
+            }
+        }
+
+        if (lay.tab_count > 0) {
+            float pill_r = 7.0f * scale;
+            float bw = roundf(scale);
+            if (bw < 1.0f) bw = 1.0f;
+            float pad = roundf(10.0f * scale);
+
+            for (int i = 0; i < lay.tab_count; i++) {
+                SDL_Rect tr = lay.tab_rects[i];
+                bool active = (i == ws->active_tab);
+                bool is_dragged = dragging && (i == drag_idx);
+                bool is_hovered = (i == hover_tab);
+                SDL_FRect pf = { (float)tr.x, (float)tr.y, (float)tr.w, (float)tr.h };
+
+                if (active || is_dragged) {
+                    ui_draw_rounded_rect(r, pf, pill_r, act_bg);
+                    SDL_Color edge = is_dragged
+                                         ? (SDL_Color){ accent.r, accent.g, accent.b, 0xE0 }
+                                         : (dark ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x1A }
+                                                 : (SDL_Color){ 0x00, 0x00, 0x00, 0x14 });
+                    ui_draw_rounded_border(r, pf, pill_r, bw, edge);
+                    float ind_w = pf.w * 0.38f;
+                    if (ind_w > 32.0f * scale) ind_w = 32.0f * scale;
+                    if (ind_w > pf.w - 12.0f * scale) ind_w = pf.w - 12.0f * scale;
+                    if (ind_w >= 8.0f) {
+                        SDL_FRect ind = {
+                            pf.x + (pf.w - ind_w) * 0.5f,
+                            pf.y + pf.h - 2.2f * scale,
+                            ind_w,
+                            2.0f * scale
+                        };
+                        ui_draw_rounded_rect(r, ind, 1.0f * scale, accent);
+                    }
+                } else if (is_hovered) {
+                    SDL_Color hov = dark
+                                        ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x12 }
+                                        : (SDL_Color){ 0x00, 0x00, 0x00, 0x0C };
+                    ui_draw_rounded_rect(r, pf, pill_r, hov);
+                }
+
+                char fallback[32];
+                const char *title = workspace_tab_title(ws, i, fallback, sizeof(fallback));
+                char short_title[68];
+                utf8_copy_prefix(short_title, sizeof(short_title), title, 64);
+                bool tab_zoomed = (ws->tabs[i].zoomed_pane != NULL && ws->tabs[i].pane_count > 1);
+                char label[104];
+                snprintf(label, sizeof(label), "%s%s", short_title,
+                         tab_zoomed ? " [ZOOM]" : "");
+
+                SDL_Rect cr = lay.close_rects[i];
+                float text_right = (cr.w > 0) ? ((float)cr.x - 4.0f * scale)
+                                              : ((float)(tr.x + tr.w) - pad);
+                float text_left = (float)tr.x + pad;
+                float text_w = text_right - text_left;
+                if (text_w > 8.0f) {
+                    SDL_Color tc = active ? fg_col : (is_hovered ? fg_col : dim_fg);
+                    if (!focused) tc.a = active ? 0xC0 : 0x88;
+                    draw_shaped_text(r, font, label, active ? TERM_FONT_STYLE_BOLD : 0,
+                                     text_left, (float)tr.y, text_w, (float)tr.h - 1.0f * scale,
+                                     tc, false);
+                }
+
+                if (cr.w > 0 && cr.h > 0 && (active || is_hovered || i == hover_close)) {
+                    if (i == hover_close) {
+                        float cx = (float)cr.x + (float)cr.w * 0.5f;
+                        float cy = (float)cr.y + (float)cr.h * 0.5f;
+                        SDL_Color hc = dark
+                                           ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x26 }
+                                           : (SDL_Color){ 0x00, 0x00, 0x00, 0x18 };
+                        ui_draw_circle(r, cx, cy, (float)cr.w * 0.5f, hc);
+                    }
+                    SDL_Color ic = (i == hover_close) ? fg_col : dim_fg;
+                    draw_close_icon(r, cr, ic, scale);
+                }
+            }
+        } else if (lay.title_rect.w > 24) {
+            const char *title = (win && win->title[0] != '\0') ? win->title : "Native Terminal";
+            char short_title[128];
+            utf8_copy_prefix(short_title, sizeof(short_title), title, 120);
+            SDL_Color tc = fg_col;
+            tc.a = focused ? 0xD8 : 0x78;
+            draw_shaped_text_centered(r, font, short_title, TERM_FONT_STYLE_BOLD,
+                                      (float)lay.title_rect.x, (float)lay.title_rect.w,
+                                      (float)px_w, 0.0f, (float)tab_bar_h, tc);
+        }
+
+        /* Sleek rounded '+' new-tab button on the right */
+        SDL_Rect pr = lay.plus_rect;
+        if (pr.w > 0 && pr.h > 0) {
+            bool can_add = ws->tab_count < TERM_MAX_TABS;
+            SDL_FRect pf = { (float)pr.x, (float)pr.y, (float)pr.w, (float)pr.h };
+            if (hover_plus && can_add) {
+                SDL_Color hf = dark
+                                   ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x1C }
+                                   : (SDL_Color){ 0x00, 0x00, 0x00, 0x12 };
+                ui_draw_rounded_rect(r, pf, 6.5f * scale, hf);
+            }
+            SDL_Color pc = !can_add ? dim_color(dim_fg, bar_bg)
+                                    : (hover_plus ? accent : (focused ? dim_fg : dim_color(dim_fg, bar_bg)));
+            draw_plus_icon(r, pr, pc, scale);
+        }
+
+        /* Subtle translucent 1px bottom separator */
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_Color bsep = dark
+                             ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x14 }
+                             : (SDL_Color){ 0x00, 0x00, 0x00, 0x18 };
+        SDL_SetRenderDrawColor(r, bsep.r, bsep.g, bsep.b, bsep.a);
+        SDL_FRect bot = { 0.0f, (float)tab_bar_h - 1.0f, (float)px_w, 1.0f };
+        SDL_RenderFillRect(r, &bot);
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+        return;
+    }
+
+    /* Classic OS native titlebar mode: flat full-width tab strip */
     float accent_h = roundf(2.0f * scale);
     if (accent_h < 2.0f) accent_h = 2.0f;
     float pad = roundf(8.0f * scale);
-
-    int hover_close = overlays ? overlays->hover_tab_close_idx : -1;
-    bool hover_plus = overlays && overlays->hover_tab_plus;
-    bool dragging = overlays && overlays->tab_drag_active;
-    int drag_idx = overlays ? overlays->dragging_tab_idx : -1;
 
     for (int i = 0; i < lay.tab_count; i++) {
         SDL_Rect tr = lay.tab_rects[i];
@@ -1629,7 +1972,7 @@ static void draw_tab_bar(SDL_Renderer *r,
 }
 
 /* --------------------------------------------------------------------------
- * Search bar overlay (Ctrl+Shift+F)
+ * Floating macOS-style rounded search bar overlay (Ctrl+Shift+F)
  * -------------------------------------------------------------------------- */
 
 static void draw_search_bar(SDL_Renderer *r,
@@ -1637,40 +1980,128 @@ static void draw_search_bar(SDL_Renderer *r,
                             const TerminalAppConfig *cfg,
                             const TermSearchState *search,
                             int px_w,
-                            int px_h,
+                            int tab_bar_h,
                             float scale)
 {
     if (!search || !search->active) return;
-    int bar_h = (int)lroundf((float)TERM_SEARCH_BAR_LOGICAL_H * scale);
-    if (bar_h < 22) bar_h = 22;
-    float bar_y = (float)(px_h - bar_h);
+    float bar_h = roundf((float)TERM_SEARCH_BAR_LOGICAL_H * scale);
+    if (bar_h < 28.0f) bar_h = 28.0f;
+    float margin = roundf(12.0f * scale);
+    float bar_w = roundf(360.0f * scale);
+    float max_w = (float)px_w - 2.0f * margin;
+    if (bar_w > max_w) bar_w = max_w;
+    if (bar_w < 160.0f) return;
 
-    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xF0);
-    SDL_Color border = term_cfg_color(cfg->accent, 0xFF);
+    float bar_x = (float)px_w - bar_w - margin;
+    float bar_y = (float)tab_bar_h + margin;
+    float rad = 10.0f * scale;
+    float bw = roundf(scale);
+    if (bw < 1.0f) bw = 1.0f;
+
+    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xEC);
+    SDL_Color accent = term_cfg_color(cfg->accent, 0xE8);
     SDL_Color fg = term_cfg_color(cfg->fg, 0xFF);
+    SDL_Color muted = dim_color(fg, bg);
+    SDL_Color border = (search->match_count > 0)
+                           ? accent
+                           : (is_dark_color(bg) ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x26 }
+                                                : (SDL_Color){ 0x00, 0x00, 0x00, 0x22 });
 
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    SDL_FRect box = { 0.0f, bar_y, (float)px_w, (float)bar_h };
-    SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(r, &box);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    SDL_FRect box = { bar_x, bar_y, bar_w, bar_h };
+    ui_draw_soft_shadow(r, box, rad, 10.0f * scale, 90);
+    ui_draw_rounded_rect(r, box, rad, bg);
+    ui_draw_rounded_border(r, box, rad, bw, border);
 
-    SDL_FRect top = { 0.0f, bar_y, (float)px_w, 2.0f };
-    SDL_SetRenderDrawColor(r, border.r, border.g, border.b, 0xFF);
-    SDL_RenderFillRect(r, &top);
-
-    char label[320];
-    if (search->match_count > 0) {
-        snprintf(label, sizeof(label), "Find: %s_   [%d/%zu]",
-                 search->query, search->current_idx + 1, search->match_count);
-    } else if (search->query_len > 0) {
-        snprintf(label, sizeof(label), "Find: %s_   [0/0]", search->query);
+    float pad = roundf(12.0f * scale);
+    float count_w = roundf(74.0f * scale);
+    char label[300];
+    if (search->query_len > 0) {
+        snprintf(label, sizeof(label), "Find: %s_", search->query);
     } else {
-        snprintf(label, sizeof(label), "Find: _   (Enter: next, Shift+Enter: prev, Esc: close)");
+        snprintf(label, sizeof(label), "Find…");
     }
-    float pad = roundf(10.0f * scale);
-    draw_shaped_text(r, font, label, 0, pad, bar_y, (float)px_w - 2.0f * pad,
-                     (float)bar_h, fg, false);
+    draw_shaped_text(r, font, label, 0, bar_x + pad, bar_y,
+                     bar_w - 2.0f * pad - count_w, bar_h,
+                     search->query_len > 0 ? fg : muted, false);
+
+    if (search->query_len > 0) {
+        char cnt[48];
+        if (search->match_count > 0) {
+            snprintf(cnt, sizeof(cnt), "%d/%zu", search->current_idx + 1, search->match_count);
+        } else {
+            snprintf(cnt, sizeof(cnt), "0/0");
+        }
+        draw_shaped_text(r, font, cnt, TERM_FONT_STYLE_BOLD,
+                         bar_x + bar_w - pad - count_w, bar_y, count_w, bar_h,
+                         search->match_count > 0 ? accent : muted, true);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Tactile floating glass toast pill
+ * -------------------------------------------------------------------------- */
+
+static void draw_toast(SDL_Renderer *r,
+                       TermFont *font,
+                       const TerminalAppConfig *cfg,
+                       const TermRenderOverlays *overlays,
+                       int px_w,
+                       int px_h,
+                       float scale)
+{
+    if (!overlays || !overlays->toast_active || !overlays->toast_text ||
+        overlays->toast_text[0] == '\0' || overlays->toast_alpha <= 0.01f || !font) {
+        return;
+    }
+    float alpha = overlays->toast_alpha;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    float margin = roundf(16.0f * scale);
+    float pad_x = roundf(14.0f * scale);
+    float dot_r = 3.5f * scale;
+    float dot_gap = roundf(9.0f * scale);
+    float toast_h = roundf(34.0f * scale);
+    if (toast_h < 28.0f) toast_h = 28.0f;
+
+    size_t tlen = strlen(overlays->toast_text);
+    const TermRunEntry *re = font_get_shaped_run(font, overlays->toast_text, tlen,
+                                                 TERM_FONT_STYLE_BOLD,
+                                                 utf8_has_arabic_rtl(overlays->toast_text, tlen));
+    float text_w = (re && !re->empty) ? (float)re->tex_w : ((float)tlen * (float)font->cell_w);
+    float toast_w = pad_x * 2.0f + dot_r * 2.0f + dot_gap + text_w;
+    float max_w = (float)px_w - 2.0f * margin;
+    if (toast_w > max_w) toast_w = max_w;
+    if (toast_w < 80.0f * scale) toast_w = 80.0f * scale;
+
+    float tx = (float)px_w - toast_w - margin;
+    float ty = (float)px_h - toast_h - margin + overlays->toast_slide_px * scale;
+    float rad = 10.0f * scale;
+    float bw = roundf(scale);
+    if (bw < 1.0f) bw = 1.0f;
+
+    SDL_Color base_bg = term_cfg_color(cfg->tab_active_bg, 0xFF);
+    bool dark = is_dark_color(base_bg);
+    SDL_Color bg = {
+        base_bg.r, base_bg.g, base_bg.b,
+        (uint8_t)lroundf(alpha * 238.0f)
+    };
+    SDL_Color acc = term_cfg_color(overlays->toast_accent_rgb,
+                                   (uint8_t)lroundf(alpha * 255.0f));
+    SDL_Color border = dark
+                           ? (SDL_Color){ acc.r, acc.g, acc.b, (uint8_t)lroundf(alpha * 110.0f) }
+                           : (SDL_Color){ acc.r, acc.g, acc.b, (uint8_t)lroundf(alpha * 140.0f) };
+    SDL_Color fg = term_cfg_color(cfg->fg, (uint8_t)lroundf(alpha * 255.0f));
+
+    SDL_FRect box = { tx, ty, toast_w, toast_h };
+    ui_draw_soft_shadow(r, box, rad, 10.0f * scale, (uint8_t)lroundf(alpha * 95.0f));
+    ui_draw_rounded_rect(r, box, rad, bg);
+    ui_draw_rounded_border(r, box, rad, bw, border);
+
+    ui_draw_circle(r, tx + pad_x + dot_r, ty + toast_h * 0.5f, dot_r, acc);
+    float text_x = tx + pad_x + dot_r * 2.0f + dot_gap;
+    float avail_w = toast_w - (pad_x * 2.0f + dot_r * 2.0f + dot_gap);
+    draw_shaped_text(r, font, overlays->toast_text, TERM_FONT_STYLE_BOLD,
+                     text_x, ty, avail_w, toast_h, fg, false);
 }
 
 /* --------------------------------------------------------------------------
@@ -1691,10 +2122,11 @@ static void draw_inspector_hud(SDL_Renderer *r,
     const TerminalScreen *scr = terminal_screen(pane->term);
     if (!scr) return;
 
-    int search_h = 0;
+    int top_offset = 0;
     if (search && search->active) {
-        search_h = (int)lroundf((float)TERM_SEARCH_BAR_LOGICAL_H * scale);
-        if (search_h < 22) search_h = 22;
+        int search_h = (int)lroundf((float)TERM_SEARCH_BAR_LOGICAL_H * scale);
+        if (search_h < 28) search_h = 28;
+        top_offset = search_h + (int)lroundf(12.0f * scale);
     }
 
     int panel_w = (int)lroundf(370.0f * scale);
@@ -1702,18 +2134,18 @@ static void draw_inspector_hud(SDL_Renderer *r,
     if (panel_w > max_w) panel_w = max_w;
     if (panel_w < 180) return;
 
-    int avail_h = px_h - tab_bar_h - search_h;
+    int avail_h = px_h - tab_bar_h - top_offset;
     if (avail_h < 80) return;
 
-    float margin = roundf(10.0f * scale);
+    float margin = roundf(12.0f * scale);
     float pad_x = roundf(14.0f * scale);
-    float pad_y = roundf(10.0f * scale);
+    float pad_y = roundf(12.0f * scale);
     float row_h = roundf(20.0f * scale);
     if (row_h < 16.0f) row_h = 16.0f;
 
     float panel_x = (float)(px_w - panel_w) - margin;
     if (panel_x < margin) panel_x = margin;
-    float panel_y = (float)tab_bar_h + margin;
+    float panel_y = (float)(tab_bar_h + top_offset) + margin;
     float panel_h = row_h * 13.2f + 2.0f * pad_y;
     if (panel_h > (float)avail_h - 2.0f * margin) {
         panel_h = (float)avail_h - 2.0f * margin;
@@ -1721,35 +2153,18 @@ static void draw_inspector_hud(SDL_Renderer *r,
 
     SDL_Color bg = { 16, 18, 24, 232 };
     SDL_Color accent = term_cfg_color(cfg->accent, 0xFF);
-    SDL_Color border = term_cfg_color(cfg->pane_active_border, 0xD0);
+    SDL_Color border = { accent.r, accent.g, accent.b, 0x90 };
     SDL_Color fg = { 232, 236, 244, 255 };
     SDL_Color muted = { 150, 160, 178, 255 };
 
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    /* Drop shadow */
-    SDL_FRect shadow = { panel_x + 3.0f * scale, panel_y + 3.0f * scale, (float)panel_w, panel_h };
-    SDL_SetRenderDrawColor(r, 0, 0, 0, 0x55);
-    SDL_RenderFillRect(r, &shadow);
-
-    SDL_FRect box = { panel_x, panel_y, (float)panel_w, panel_h };
-    SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(r, &box);
-
-    /* Subtle border + accent left bar */
+    float rad = 10.0f * scale;
     float bw = roundf(scale);
     if (bw < 1.0f) bw = 1.0f;
-    SDL_SetRenderDrawColor(r, border.r, border.g, border.b, border.a);
-    SDL_FRect top = { panel_x, panel_y, (float)panel_w, bw };
-    SDL_FRect bot = { panel_x, panel_y + panel_h - bw, (float)panel_w, bw };
-    SDL_FRect rgt = { panel_x + (float)panel_w - bw, panel_y, bw, panel_h };
-    SDL_RenderFillRect(r, &top);
-    SDL_RenderFillRect(r, &bot);
-    SDL_RenderFillRect(r, &rgt);
 
-    SDL_SetRenderDrawColor(r, accent.r, accent.g, accent.b, 0xFF);
-    SDL_FRect lft = { panel_x, panel_y, 3.0f * bw, panel_h };
-    SDL_RenderFillRect(r, &lft);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    SDL_FRect box = { panel_x, panel_y, (float)panel_w, panel_h };
+    ui_draw_soft_shadow(r, box, rad, 12.0f * scale, 110);
+    ui_draw_rounded_rect(r, box, rad, bg);
+    ui_draw_rounded_border(r, box, rad, bw, border);
 
     float tx = panel_x + pad_x;
     float tw = (float)panel_w - 2.0f * pad_x;
@@ -1878,24 +2293,19 @@ static void draw_context_menu(SDL_Renderer *r,
 {
     if (!menu || !menu->open || !font || !cfg) return;
 
-    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xF5);
-    SDL_Color border = term_cfg_color(cfg->pane_active_border, 0xE0);
-    SDL_Color sep_col = term_cfg_color(cfg->pane_border, 0xB0);
+    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xF2);
+    SDL_Color border = is_dark_color(bg) ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x24 }
+                                         : (SDL_Color){ 0x00, 0x00, 0x00, 0x1E };
+    SDL_Color sep_col = is_dark_color(bg) ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x18 }
+                                          : (SDL_Color){ 0x00, 0x00, 0x00, 0x16 };
     SDL_Color accent = term_cfg_color(cfg->accent, 0xFF);
     SDL_Color fg = term_cfg_color(cfg->fg, 0xFF);
     SDL_Color hover_fg = contrast_text_for(accent);
     SDL_Color hint_col = dim_color(fg, bg);
 
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-
-    SDL_FRect shadow = {
-        (float)menu->x_px + 3.0f * scale,
-        (float)menu->y_px + 4.0f * scale,
-        (float)menu->width_px,
-        (float)menu->height_px
-    };
-    SDL_SetRenderDrawColor(r, 0, 0, 0, 0x60);
-    SDL_RenderFillRect(r, &shadow);
+    float rad = 10.0f * scale;
+    float bw = roundf(scale);
+    if (bw < 1.0f) bw = 1.0f;
 
     SDL_FRect box = {
         (float)menu->x_px,
@@ -1903,20 +2313,11 @@ static void draw_context_menu(SDL_Renderer *r,
         (float)menu->width_px,
         (float)menu->height_px
     };
-    SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(r, &box);
+    ui_draw_soft_shadow(r, box, rad, 12.0f * scale, 115);
+    ui_draw_rounded_rect(r, box, rad, bg);
+    ui_draw_rounded_border(r, box, rad, bw, border);
 
-    float bw = roundf(scale);
-    if (bw < 1.0f) bw = 1.0f;
-    SDL_SetRenderDrawColor(r, border.r, border.g, border.b, border.a);
-    SDL_FRect top = { box.x, box.y, box.w, bw };
-    SDL_FRect bot = { box.x, box.y + box.h - bw, box.w, bw };
-    SDL_FRect lft = { box.x, box.y, bw, box.h };
-    SDL_FRect rgt = { box.x + box.w - bw, box.y, bw, box.h };
-    SDL_RenderFillRect(r, &top);
-    SDL_RenderFillRect(r, &bot);
-    SDL_RenderFillRect(r, &lft);
-    SDL_RenderFillRect(r, &rgt);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
 
     float pad_x = roundf(12.0f * scale);
     float hint_w = roundf(92.0f * scale);
@@ -1927,8 +2328,8 @@ static void draw_context_menu(SDL_Renderer *r,
         /* Draw separator line before grouped sections */
         if (i == 2 || i == 6 || i == 10) {
             float sy = (float)ir.y - (float)menu->sep_h_px * 0.5f;
-            SDL_FRect sep = { (float)menu->x_px + 8.0f * scale, sy,
-                              (float)menu->width_px - 16.0f * scale, 1.0f };
+            SDL_FRect sep = { (float)menu->x_px + 10.0f * scale, sy,
+                              (float)menu->width_px - 20.0f * scale, 1.0f };
             SDL_SetRenderDrawColor(r, sep_col.r, sep_col.g, sep_col.b, sep_col.a);
             SDL_RenderFillRect(r, &sep);
         }
@@ -1936,13 +2337,12 @@ static void draw_context_menu(SDL_Renderer *r,
         bool hovered = (i == menu->hover_idx);
         if (hovered) {
             SDL_FRect hr = {
-                (float)ir.x + 4.0f * scale,
+                (float)ir.x + 5.0f * scale,
                 (float)ir.y + 1.0f,
-                (float)ir.w - 8.0f * scale,
+                (float)ir.w - 10.0f * scale,
                 (float)ir.h - 2.0f
             };
-            SDL_SetRenderDrawColor(r, accent.r, accent.g, accent.b, 0xFF);
-            SDL_RenderFillRect(r, &hr);
+            ui_draw_rounded_rect(r, hr, 6.0f * scale, accent);
         }
 
         SDL_Color tc = hovered ? hover_fg : fg;
@@ -1997,25 +2397,25 @@ static void draw_zoom_badge(SDL_Renderer *r,
                             int tab_bar_h,
                             float scale)
 {
-    float bw = roundf(66.0f * scale);
+    float bw_rect = roundf(66.0f * scale);
     float bh = roundf(20.0f * scale);
     float pad = roundf(8.0f * scale);
-    float x = (float)px_w - bw - pad;
+    float x = (float)px_w - bw_rect - pad;
     float y = (float)tab_bar_h + pad;
     if (x < 0.0f) return;
 
     SDL_Color accent = term_cfg_color(cfg->accent, 0xFF);
-    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xE0);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    SDL_FRect pill = { x, y, bw, bh };
-    SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, bg.a);
-    SDL_RenderFillRect(r, &pill);
-    SDL_SetRenderDrawColor(r, accent.r, accent.g, accent.b, 0xFF);
-    SDL_RenderRect(r, &pill);
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    SDL_Color bg = term_cfg_color(cfg->tab_active_bg, 0xE6);
+    float rad = 6.0f * scale;
+    float bw = roundf(scale);
+    if (bw < 1.0f) bw = 1.0f;
+    SDL_FRect pill = { x, y, bw_rect, bh };
+    ui_draw_soft_shadow(r, pill, rad, 6.0f * scale, 70);
+    ui_draw_rounded_rect(r, pill, rad, bg);
+    ui_draw_rounded_border(r, pill, rad, bw, accent);
 
     draw_shaped_text(r, font, "[ZOOM]", TERM_FONT_STYLE_BOLD,
-                     x + 4.0f * scale, y, bw - 8.0f * scale, bh, accent, false);
+                     x + 4.0f * scale, y, bw_rect - 8.0f * scale, bh, accent, false);
 }
 
 void renderer_draw_workspace(TermRenderState *rs,
@@ -2047,7 +2447,7 @@ void renderer_draw_workspace(TermRenderState *rs,
     SDL_RenderClear(r);
 
     int tab_bar_h = workspace_tab_bar_height(ws, cfg, win->display_scale);
-    draw_tab_bar(r, font, ws, cfg, overlays, win->px_w, tab_bar_h, win->display_scale);
+    draw_tab_bar(r, win, font, ws, cfg, overlays, win->px_w, tab_bar_h, win->display_scale);
 
     if (tab && tab->root) {
         if (is_zoomed) {
@@ -2066,10 +2466,30 @@ void renderer_draw_workspace(TermRenderState *rs,
                            win->px_w, win->px_h, tab_bar_h, search, win->display_scale);
     }
 
-    draw_search_bar(r, font, cfg, search, win->px_w, win->px_h, win->display_scale);
+    draw_search_bar(r, font, cfg, search, win->px_w, tab_bar_h, win->display_scale);
+
+    draw_toast(r, font, cfg, overlays, win->px_w, win->px_h, win->display_scale);
 
     if (overlays && overlays->ctx_menu && overlays->ctx_menu->open) {
         draw_context_menu(r, font, cfg, overlays->ctx_menu, win->display_scale);
+    }
+
+    /* Subtle 1px translucent hairline outline around borderless window perimeter */
+    if (win->integrated_titlebar && !window_is_maximized(win)) {
+        SDL_Color hl = is_dark_color(bg)
+                           ? (SDL_Color){ 0xFF, 0xFF, 0xFF, 0x17 }
+                           : (SDL_Color){ 0x00, 0x00, 0x00, 0x24 };
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, hl.r, hl.g, hl.b, hl.a);
+        SDL_FRect top = { 0.0f, 0.0f, (float)win->px_w, 1.0f };
+        SDL_FRect bot = { 0.0f, (float)win->px_h - 1.0f, (float)win->px_w, 1.0f };
+        SDL_FRect lft = { 0.0f, 0.0f, 1.0f, (float)win->px_h };
+        SDL_FRect rgt = { (float)win->px_w - 1.0f, 0.0f, 1.0f, (float)win->px_h };
+        SDL_RenderFillRect(r, &top);
+        SDL_RenderFillRect(r, &bot);
+        SDL_RenderFillRect(r, &lft);
+        SDL_RenderFillRect(r, &rgt);
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
     }
 
     SDL_RenderPresent(r);

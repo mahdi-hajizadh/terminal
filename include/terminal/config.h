@@ -27,6 +27,10 @@ extern "C" {
 #define TERM_CFG_MIN_OPACITY 0.25f
 #define TERM_CFG_MAX_OPACITY 1.0f
 
+#define TERM_CFG_DEFAULT_INACTIVE_DIM 0.12f
+#define TERM_CFG_MIN_INACTIVE_DIM 0.0f
+#define TERM_CFG_MAX_INACTIVE_DIM 0.6f
+
 #define TERM_CFG_CURSOR_BLOCK 0
 #define TERM_CFG_CURSOR_UNDERLINE 1
 #define TERM_CFG_CURSOR_BAR 2
@@ -115,10 +119,14 @@ typedef struct {
     bool desktop_notifications;   /* Default true (allow OSC 9/777 notifications) */
     bool detect_urls;             /* Default true (plain-text URL auto-detection) */
     bool color_emoji;             /* Default true (NotoColorEmoji full-color rendering) */
+    bool smooth_cursor;           /* Default true (120Hz smooth cursor glide) */
+    bool smooth_scroll;           /* Default true (sub-pixel momentum scrollback) */
+    bool integrated_titlebar;     /* Default true (unified macOS-style headerbar + traffic lights) */
     int tab_bar_style;            /* Default TERM_TAB_BAR_AUTO (0=auto, 1=always, 2=never) */
     int window_width;             /* Default 920, clamped [320, 3840] */
     int window_height;            /* Default 580, clamped [200, 2160] */
     float opacity;                /* Default 1.0f, clamped [0.25f, 1.0f] */
+    float inactive_pane_dim;      /* Default 0.12f, clamped [0.0f, 0.6f] */
     char shell[256];              /* Optional override; empty = /bin/bash */
     char theme[64];               /* Default "charcoal"; 15 built-in presets */
 

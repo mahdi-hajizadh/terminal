@@ -878,6 +878,11 @@ void config_print_effective(const TerminalAppConfig *cfg, FILE *out)
     fprintf(out, "window_width = %d\n", cfg->window_width);
     fprintf(out, "window_height = %d\n", cfg->window_height);
     fprintf(out, "tab_bar_style = %s\n", tab_bar_style_name(cfg->tab_bar_style));
+    fprintf(out, "integrated_titlebar = %s\n",
+            cfg->integrated_titlebar ? "true" : "false");
+    fprintf(out, "smooth_cursor = %s\n", cfg->smooth_cursor ? "true" : "false");
+    fprintf(out, "smooth_scroll = %s\n", cfg->smooth_scroll ? "true" : "false");
+    fprintf(out, "inactive_pane_dim = %.6g\n", (double)cfg->inactive_pane_dim);
     fprintf(out, "opacity = %.6g\n", (double)cfg->opacity);
     fprintf(out, "padding_x = %d\n", cfg->padding_x);
     fprintf(out, "padding_y = %d\n", cfg->padding_y);
@@ -1014,10 +1019,14 @@ void config_init_defaults(TerminalAppConfig *cfg)
     cfg->desktop_notifications = true;
     cfg->detect_urls = true;
     cfg->color_emoji = true;
+    cfg->smooth_cursor = true;
+    cfg->smooth_scroll = true;
+    cfg->integrated_titlebar = true;
     cfg->tab_bar_style = TERM_TAB_BAR_AUTO;
     cfg->window_width = TERM_CFG_DEFAULT_WINDOW_WIDTH;
     cfg->window_height = TERM_CFG_DEFAULT_WINDOW_HEIGHT;
     cfg->opacity = TERM_CFG_DEFAULT_OPACITY;
+    cfg->inactive_pane_dim = TERM_CFG_DEFAULT_INACTIVE_DIM;
     cfg->keybind_count = 0;
     (void)config_apply_theme(cfg, TERM_CFG_DEFAULT_THEME);
 }
@@ -1140,6 +1149,25 @@ static void apply_kv(TerminalAppConfig *cfg,
     }
     if (slice_ieq(key, key_len, "color_emoji")) {
         (void)parse_bool(val, val_len, &cfg->color_emoji);
+        return;
+    }
+    if (slice_ieq(key, key_len, "smooth_cursor")) {
+        (void)parse_bool(val, val_len, &cfg->smooth_cursor);
+        return;
+    }
+    if (slice_ieq(key, key_len, "smooth_scroll")) {
+        (void)parse_bool(val, val_len, &cfg->smooth_scroll);
+        return;
+    }
+    if (slice_ieq(key, key_len, "integrated_titlebar")) {
+        (void)parse_bool(val, val_len, &cfg->integrated_titlebar);
+        return;
+    }
+    if (slice_ieq(key, key_len, "inactive_pane_dim")) {
+        (void)parse_clamped_float(val, val_len,
+                                  TERM_CFG_MIN_INACTIVE_DIM,
+                                  TERM_CFG_MAX_INACTIVE_DIM,
+                                  &cfg->inactive_pane_dim);
         return;
     }
     if (slice_ieq(key, key_len, "tab_bar_style")) {
@@ -1457,6 +1485,16 @@ bool config_write_example(const char *path)
         "\n"
         "# Tab bar visibility: auto (when >1 tab), always, or never\n"
         "tab_bar_style = auto\n"
+        "\n"
+        "# Unified macOS-style dark headerbar + tabs + traffic lights (false = OS native titlebar)\n"
+        "integrated_titlebar = true\n"
+        "\n"
+        "# Smooth 120Hz cursor glide and sub-pixel momentum scrollback\n"
+        "smooth_cursor = true\n"
+        "smooth_scroll = true\n"
+        "\n"
+        "# Dim veil opacity over inactive split panes (0.0..0.6)\n"
+        "inactive_pane_dim = 0.12\n"
         "\n"
         "# Window opacity (0.25..1.0)\n"
         "opacity = 1.0\n"

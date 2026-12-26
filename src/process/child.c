@@ -242,7 +242,7 @@ void terminal_child_exec(const char *slave_name,
     /* Inject TERM_PROGRAM and TERM_PROGRAM_VERSION using a stack-allocated
      * pointer array (strictly async-signal-safe, zero heap allocation). */
     static char term_program_entry[] = "TERM_PROGRAM=terminal";
-    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.7.0";
+    static char term_program_ver_entry[] = "TERM_PROGRAM_VERSION=0.8.0";
     char *merged_env[2048];
     size_t out = 0;
     int overflow = 0;

@@ -594,6 +594,22 @@ bool layout_hit_divider(TermTab *tab,
     return hit_divider_subtree(tab->root, px, py, out_node, out_is_vertical);
 }
 
+bool workspace_show_tab_pills(const TermWorkspace *ws,
+                              const TerminalAppConfig *cfg)
+{
+    if (!ws || ws->tab_count <= 0) {
+        return false;
+    }
+    int style = cfg ? cfg->tab_bar_style : TERM_TAB_BAR_AUTO;
+    if (style == TERM_TAB_BAR_NEVER) {
+        return false;
+    }
+    if (style == TERM_TAB_BAR_AUTO && ws->tab_count <= 1) {
+        return false;
+    }
+    return true;
+}
+
 int workspace_tab_bar_height(const TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
                              float display_scale)
@@ -601,25 +617,26 @@ int workspace_tab_bar_height(const TermWorkspace *ws,
     if (!ws || ws->tab_count <= 0) {
         return 0;
     }
-    int style = cfg ? cfg->tab_bar_style : TERM_TAB_BAR_AUTO;
-    if (style == TERM_TAB_BAR_NEVER) {
-        return 0;
-    }
-    if (style == TERM_TAB_BAR_AUTO && ws->tab_count <= 1) {
-        return 0;
-    }
     if (display_scale <= 0.0f) {
         display_scale = 1.0f;
+    }
+    if (cfg && cfg->integrated_titlebar) {
+        int h = (int)lroundf((float)TERM_HEADER_BAR_LOGICAL_H * display_scale);
+        return h < 28 ? 28 : h;
+    }
+    if (!workspace_show_tab_pills(ws, cfg)) {
+        return 0;
     }
     int h = (int)lroundf((float)TERM_TAB_BAR_LOGICAL_H * display_scale);
     return h < 20 ? 20 : h;
 }
 
-void workspace_tab_bar_layout(const TermWorkspace *ws,
-                              int px_w,
-                              int tab_bar_h,
-                              float display_scale,
-                              TermTabBarLayout *out)
+void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
+                                 const TerminalAppConfig *cfg,
+                                 int px_w,
+                                 int tab_bar_h,
+                                 float display_scale,
+                                 TermTabBarLayout *out)
 {
     if (!out) {
         return;
@@ -632,8 +649,104 @@ void workspace_tab_bar_layout(const TermWorkspace *ws,
         display_scale = 1.0f;
     }
 
-    out->tab_count = ws->tab_count;
     out->tab_bar_h = tab_bar_h;
+
+    if (cfg && cfg->integrated_titlebar) {
+        out->integrated = true;
+
+        int cy = tab_bar_h / 2;
+        int first_cx = (int)lroundf(20.0f * display_scale);
+        int step = (int)lroundf(20.0f * display_scale);
+        int hit_sz = (int)lroundf(16.0f * display_scale);
+        if (hit_sz < 14) hit_sz = 14;
+        if (hit_sz > tab_bar_h - 4) hit_sz = tab_bar_h - 4;
+        for (int i = 0; i < 3; i++) {
+            int cx = first_cx + i * step;
+            out->tl_rects[i] = (SDL_Rect){ cx - hit_sz / 2, cy - hit_sz / 2, hit_sz, hit_sz };
+        }
+        int gpad = (int)lroundf(4.0f * display_scale);
+        int gx = out->tl_rects[0].x - gpad;
+        int gy = out->tl_rects[0].y - gpad;
+        if (gx < 0) gx = 0;
+        if (gy < 0) gy = 0;
+        int gx1 = out->tl_rects[2].x + out->tl_rects[2].w + gpad;
+        int gy1 = out->tl_rects[2].y + out->tl_rects[2].h + gpad;
+        if (gy1 > tab_bar_h) gy1 = tab_bar_h;
+        out->tl_group_rect = (SDL_Rect){ gx, gy, gx1 - gx, gy1 - gy };
+
+        if (cfg->tab_bar_style != TERM_TAB_BAR_NEVER) {
+            int plus_sz = (int)lroundf(26.0f * display_scale);
+            int max_plus = tab_bar_h - (int)lroundf(8.0f * display_scale);
+            if (plus_sz > max_plus) plus_sz = max_plus;
+            if (plus_sz < 18) plus_sz = 18;
+            int right_pad = (int)lroundf(10.0f * display_scale);
+            int px = px_w - right_pad - plus_sz;
+            if (px > gx1 + 8) {
+                out->plus_rect = (SDL_Rect){ px, (tab_bar_h - plus_sz) / 2, plus_sz, plus_sz };
+            }
+        }
+
+        int left_bound = gx1 + (int)lroundf(14.0f * display_scale);
+        int right_bound = (out->plus_rect.w > 0 ? out->plus_rect.x : px_w) -
+                          (int)lroundf(10.0f * display_scale);
+
+        if (workspace_show_tab_pills(ws, cfg) && right_bound > left_bound + 24) {
+            int area_w = right_bound - left_bound;
+            int gap = (int)lroundf(6.0f * display_scale);
+            if (gap < 4) gap = 4;
+            int total_gap = gap * (ws->tab_count - 1);
+            if (area_w - total_gap < ws->tab_count * 24) {
+                gap = 2;
+                total_gap = gap * (ws->tab_count - 1);
+            }
+            int avail = area_w - total_gap;
+            if (avail < 1) avail = 1;
+            int pill_w = avail / ws->tab_count;
+            int max_pill_w = (int)lroundf(220.0f * display_scale);
+            if (pill_w > max_pill_w) pill_w = max_pill_w;
+            if (pill_w < 16) pill_w = 16;
+
+            int pill_pad_y = (int)lroundf(6.0f * display_scale);
+            if (pill_pad_y < 4) pill_pad_y = 4;
+            int pill_h = tab_bar_h - 2 * pill_pad_y;
+            if (pill_h < 16) pill_h = tab_bar_h - 4;
+
+            int close_sz = (int)lroundf(16.0f * display_scale);
+            if (close_sz > pill_h - 4) close_sz = pill_h - 4;
+            if (close_sz < 10) close_sz = 10;
+            int close_pad = (int)lroundf(6.0f * display_scale);
+            if (close_pad < 3) close_pad = 3;
+            int min_tab_for_close = (int)lroundf(54.0f * display_scale);
+
+            out->tab_count = ws->tab_count;
+            for (int i = 0; i < ws->tab_count && i < TERM_MAX_TABS; i++) {
+                int tx = left_bound + i * (pill_w + gap);
+                int tw = pill_w;
+                if (tx + tw > right_bound) {
+                    tw = right_bound - tx;
+                }
+                if (tw < 8) tw = 8;
+                out->tab_rects[i] = (SDL_Rect){ tx, pill_pad_y, tw, pill_h };
+                if (tw >= min_tab_for_close) {
+                    out->close_rects[i] = (SDL_Rect){
+                        tx + tw - close_pad - close_sz,
+                        pill_pad_y + (pill_h - close_sz) / 2,
+                        close_sz,
+                        close_sz
+                    };
+                } else {
+                    out->close_rects[i] = (SDL_Rect){ 0, 0, 0, 0 };
+                }
+            }
+        } else {
+            out->tab_count = 0;
+            int tw = right_bound > left_bound ? (right_bound - left_bound) : 0;
+            out->title_rect = (SDL_Rect){ left_bound, 0, tw, tab_bar_h };
+        }
+        return;
+    }
+
+    out->tab_count = ws->tab_count;
 
     int plus_w = (int)lroundf(30.0f * display_scale);
     if (plus_w < tab_bar_h) {
@@ -679,6 +792,15 @@ void workspace_tab_bar_layout(const TermWorkspace *ws,
             out->close_rects[i] = (SDL_Rect){ 0, 0, 0, 0 };
         }
     }
+}
+
+void workspace_tab_bar_layout(const TermWorkspace *ws,
+                              int px_w,
+                              int tab_bar_h,
+                              float display_scale,
+                              TermTabBarLayout *out)
+{
+    workspace_tab_bar_layout_ex(ws, NULL, px_w, tab_bar_h, display_scale, out);
 }
 
 int workspace_tab_at_pixel(const TermWorkspace *ws,

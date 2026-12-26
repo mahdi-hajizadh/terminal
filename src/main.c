@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <locale.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -37,7 +38,94 @@ typedef struct {
     uint8_t *drain_buf;
     bool running;
     bool io_wakeup;
+    int frame_interval_ms;
+    Uint64 last_step_ns;
+    TermToast toast;
 } TermApp;
+
+static void update_frame_interval(TermApp *app)
+{
+    float hz = window_refresh_hz(&app->win);
+    int ms = (int)floorf(1000.0f / hz);
+    if (ms < 4) ms = 4;
+    if (ms > 16) ms = 16;
+    app->frame_interval_ms = ms;
+}
+
+static void show_toast(TermApp *app, const char *text)
+{
+    if (!app || !text || text[0] == '\0') return;
+    motion_toast_show(&app->toast, text, app->cfg.accent, SDL_GetTicks(), TERM_TOAST_DURATION_MS);
+    renderer_invalidate(&app->rs);
+}
+
+static bool pt_in_sdl_rect(SDL_Rect r, int x, int y)
+{
+    return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static SDL_HitTestResult SDLCALL window_hit_test_cb(SDL_Window *sdl_win,
+                                                    const SDL_Point *area,
+                                                    void *data)
+{
+    TermApp *app = (TermApp *)data;
+    if (!app || !sdl_win || !area || !app->win.integrated_titlebar) {
+        return SDL_HITTEST_NORMAL;
+    }
+
+    int lw = app->win.log_w;
+    int lh = app->win.log_h;
+    if (lw <= 0 || lh <= 0) {
+        (void)SDL_GetWindowSize(sdl_win, &lw, &lh);
+    }
+
+    bool maximized = (SDL_GetWindowFlags(sdl_win) & SDL_WINDOW_MAXIMIZED) != 0;
+    if (!maximized && lw > 0 && lh > 0) {
+        const int edge = TERM_RESIZE_BORDER_LOGICAL;
+        bool on_left   = area->x < edge;
+        bool on_right  = area->x >= lw - edge;
+        bool on_top    = area->y < edge;
+        bool on_bottom = area->y >= lh - edge;
+
+        if (on_top && on_left)     return SDL_HITTEST_RESIZE_TOPLEFT;
+        if (on_top && on_right)    return SDL_HITTEST_RESIZE_TOPRIGHT;
+        if (on_bottom && on_left)  return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+        if (on_bottom && on_right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+        if (on_top)                return SDL_HITTEST_RESIZE_TOP;
+        if (on_bottom)             return SDL_HITTEST_RESIZE_BOTTOM;
+        if (on_left)               return SDL_HITTEST_RESIZE_LEFT;
+        if (on_right)              return SDL_HITTEST_RESIZE_RIGHT;
+    }
+
+    float px_x = 0.0f, px_y = 0.0f;
+    window_log_to_px(&app->win, (float)area->x, (float)area->y, &px_x, &px_y);
+    int ix = (int)px_x;
+    int iy = (int)px_y;
+
+    float scale = app->win.display_scale > 0.0f ? app->win.display_scale : 1.0f;
+    int header_h = workspace_tab_bar_height(&app->ws, &app->cfg, scale);
+    if (header_h > 0 && iy >= 0 && iy < header_h) {
+        TermTabBarLayout lay;
+        workspace_tab_bar_layout_ex(&app->ws, &app->cfg, app->win.px_w, header_h, scale, &lay);
+        if (pt_in_sdl_rect(lay.tl_group_rect, ix, iy) ||
+            pt_in_sdl_rect(lay.tl_rects[0], ix, iy) ||
+            pt_in_sdl_rect(lay.tl_rects[1], ix, iy) ||
+            pt_in_sdl_rect(lay.tl_rects[2], ix, iy)) {
+            return SDL_HITTEST_NORMAL;
+        }
+        if (pt_in_sdl_rect(lay.plus_rect, ix, iy)) {
+            return SDL_HITTEST_NORMAL;
+        }
+        for (int i = 0; i < lay.tab_count; i++) {
+            if (pt_in_sdl_rect(lay.tab_rects[i], ix, iy)) {
+                return SDL_HITTEST_NORMAL;
+            }
+        }
+        return SDL_HITTEST_DRAGGABLE;
+    }
+
+    return SDL_HITTEST_NORMAL;
+}
 
 static void wake_ui_cb(void *user)
 {
@@ -150,8 +238,13 @@ static void sync_pane_colors(TermPane *pane, const TerminalAppConfig *cfg)
     }
 }
 
-static TermRenderOverlays make_overlays(const TermApp *app)
+static TermRenderOverlays make_overlays(TermApp *app, Uint64 now_ms)
 {
+    float toast_slide = 0.0f;
+    float toast_alpha = 0.0f;
+    if (app->toast.active) {
+        toast_alpha = motion_toast_eval(&app->toast, now_ms, &toast_slide);
+    }
     TermRenderOverlays ov = {
         .hover_pane_id = app->input.hover_pane_id,
         .hover_hyperlink_id = app->input.hover_hyperlink_id,
@@ -159,13 +252,93 @@ static TermRenderOverlays make_overlays(const TermApp *app)
         .hover_url_start_col = app->input.hover_url_start_col,
         .hover_url_end_col = app->input.hover_url_end_col,
         .hover_tab_close_idx = app->input.hover_tab_close_idx,
+        .hover_tab_idx = app->input.hover_tab_idx,
         .hover_tab_plus = app->input.hover_tab_plus,
+        .hover_tl_group = app->input.hover_tl_group,
+        .hover_tl_idx = app->input.hover_tl_idx,
         .tab_drag_active = app->input.tab_drag_active,
         .dragging_tab_idx = app->input.dragging_tab_idx,
         .inspector_open = app->inspector_open,
         .ctx_menu = &app->input.ctx_menu,
+        .toast_active = app->toast.active,
+        .toast_text = app->toast.text,
+        .toast_accent_rgb = app->toast.accent_rgb,
+        .toast_alpha = toast_alpha,
+        .toast_slide_px = toast_slide,
     };
     return ov;
+}
+
+static bool step_animations(TermApp *app, Uint64 now_ms, float dt_sec)
+{
+    bool anim_active = false;
+    TermTab *tab = workspace_active_tab(&app->ws);
+    float cell_h = (app->font.cell_h > 0) ? (float)app->font.cell_h : 16.0f;
+
+    if (tab && tab->root) {
+        TermPane *panes[TERM_MAX_TOTAL_PANES];
+        size_t count = workspace_collect_panes(&app->ws, panes, TERM_MAX_TOTAL_PANES);
+        for (size_t i = 0; i < count; i++) {
+            TermPane *p = panes[i];
+            if (!p || !p->term) continue;
+            if (app->cfg.smooth_scroll) {
+                int max_sb = terminal_scrollback_count(p->term);
+                float max_px = (float)max_sb * cell_h;
+                motion_scroll_clamp(&p->smooth_scroll, max_px);
+                if (p->smooth_scroll.active) {
+                    float prev_px = p->smooth_scroll.px_cur;
+                    float prev_alpha = p->smooth_scroll.scrollbar_alpha;
+                    bool still = motion_scroll_step(&p->smooth_scroll, dt_sec, now_ms);
+                    int new_off = (cell_h > 0.0f) ? (int)floorf(p->smooth_scroll.px_cur / cell_h) : 0;
+                    if (new_off < 0) new_off = 0;
+                    if (new_off > max_sb) new_off = max_sb;
+                    float new_sub_y = p->smooth_scroll.px_cur - (float)new_off * cell_h;
+                    if (new_sub_y < 0.0f) new_sub_y = 0.0f;
+                    if (new_off != p->scrollback_offset ||
+                        fabsf(new_sub_y - p->scroll_sub_y) > 0.05f ||
+                        fabsf(p->smooth_scroll.px_cur - prev_px) > 0.05f ||
+                        fabsf(p->smooth_scroll.scrollbar_alpha - prev_alpha) > 0.002f) {
+                        p->dirty = true;
+                        renderer_invalidate(&app->rs);
+                    }
+                    p->scrollback_offset = new_off;
+                    p->scroll_sub_y = new_sub_y;
+                    if (still) anim_active = true;
+                }
+            } else {
+                p->scroll_sub_y = 0.0f;
+            }
+
+            if (p == tab->active_pane && app->cfg.smooth_cursor && p->scrollback_offset == 0) {
+                if (p->smooth_cursor.active) {
+                    if (motion_cursor_step(&p->smooth_cursor, dt_sec)) {
+                        anim_active = true;
+                    }
+                    renderer_invalidate(&app->rs);
+                }
+            }
+
+            if (p->bell_flashing && now_ms < p->bell_flash_until_ms) {
+                anim_active = true;
+            }
+            uint8_t pstate = TERM_PROGRESS_NONE, ppct = 0;
+            terminal_progress(p->term, &pstate, &ppct);
+            if (pstate == TERM_PROGRESS_INDETERMINATE) {
+                anim_active = true;
+            }
+        }
+    }
+
+    if (app->toast.active) {
+        float unused_slide = 0.0f;
+        (void)motion_toast_eval(&app->toast, now_ms, &unused_slide);
+        if (app->toast.active) {
+            anim_active = true;
+        }
+        renderer_invalidate(&app->rs);
+    }
+
+    return anim_active;
 }
 
 static void spawn_detached_exec(const char *path, char *const argv[], bool use_path)
@@ -450,6 +623,10 @@ static void sync_pane_sizes(TermApp *app)
             if (terminal_resize(p->term, p->cols, p->rows)) {
                 int max_sb = terminal_scrollback_count(p->term);
                 if (p->scrollback_offset > max_sb) p->scrollback_offset = max_sb;
+                motion_cursor_reset(&p->smooth_cursor);
+                if (cell_h > 0) {
+                    motion_scroll_clamp(&p->smooth_scroll, (float)max_sb * (float)cell_h);
+                }
                 p->dirty = true;
             }
         }
@@ -502,7 +679,15 @@ static void search_scroll_to_match(TermApp *app)
         int new_off = sb_count - desired_top;
         if (new_off < 0) new_off = 0;
         if (new_off > sb_count) new_off = sb_count;
-        p->scrollback_offset = new_off;
+        if (app->cfg.smooth_scroll && app->font.cell_h > 0) {
+            float cell_h = (float)app->font.cell_h;
+            motion_scroll_set_target(&p->smooth_scroll, (float)new_off * cell_h,
+                                     (float)sb_count * cell_h, false, SDL_GetTicks());
+        } else {
+            p->scrollback_offset = new_off;
+            p->scroll_sub_y = 0.0f;
+            motion_scroll_reset(&p->smooth_scroll);
+        }
     }
     p->dirty = true;
     renderer_invalidate(&app->rs);
@@ -568,6 +753,9 @@ static void sync_active_context(TermApp *app, TermPane *prev_alive, bool notify_
     }
     app->input.pane = active;
     if (active) {
+        if (prev_alive != active) {
+            motion_cursor_reset(&active->smooth_cursor);
+        }
         if (notify_focus && prev_alive != active && app->win.focused) {
             input_handle_focus(&app->input, true);
         }
@@ -589,11 +777,25 @@ static void jump_prompt(TermApp *app, int dir)
         int new_off = sb_count - target;
         if (new_off < 0) new_off = 0;
         if (new_off > sb_count) new_off = sb_count;
-        p->scrollback_offset = new_off;
+        if (app->cfg.smooth_scroll && app->font.cell_h > 0) {
+            float cell_h = (float)app->font.cell_h;
+            motion_scroll_set_target(&p->smooth_scroll, (float)new_off * cell_h,
+                                     (float)sb_count * cell_h, false, SDL_GetTicks());
+        } else {
+            p->scrollback_offset = new_off;
+            p->scroll_sub_y = 0.0f;
+        }
         p->dirty = true;
         renderer_invalidate(&app->rs);
     } else if (dir > 0 && p->scrollback_offset > 0) {
-        p->scrollback_offset = 0;
+        if (app->cfg.smooth_scroll && app->font.cell_h > 0) {
+            motion_scroll_set_target(&p->smooth_scroll, 0.0f,
+                                     (float)sb_count * (float)app->font.cell_h,
+                                     false, SDL_GetTicks());
+        } else {
+            p->scrollback_offset = 0;
+            p->scroll_sub_y = 0.0f;
+        }
         p->dirty = true;
         renderer_invalidate(&app->rs);
     }
@@ -737,25 +939,40 @@ static void handle_action(TermApp *app, TermAction act)
         }
         break;
     }
-    case TERM_ACTION_COPY:
+    case TERM_ACTION_COPY: {
+        TermPane *p = workspace_active_pane(&app->ws);
+        bool had_sel = (p && p->sel.has_selection);
         input_copy_selection(&app->input);
+        if (had_sel) {
+            show_toast(app, "✓ Copied");
+        }
         break;
+    }
     case TERM_ACTION_PASTE:
         input_paste_clipboard(&app->input);
         break;
     case TERM_ACTION_ZOOM_IN:
         if (font_set_base_size(&app->font, app->font.base_pt_size + 1.0f)) {
             sync_pane_sizes(app);
+            char msg[48];
+            snprintf(msg, sizeof(msg), "Font: %.1f pt", app->font.base_pt_size);
+            show_toast(app, msg);
         }
         break;
     case TERM_ACTION_ZOOM_OUT:
         if (font_set_base_size(&app->font, app->font.base_pt_size - 1.0f)) {
             sync_pane_sizes(app);
+            char msg[48];
+            snprintf(msg, sizeof(msg), "Font: %.1f pt", app->font.base_pt_size);
+            show_toast(app, msg);
         }
         break;
     case TERM_ACTION_ZOOM_RESET:
         if (font_set_base_size(&app->font, app->base_font_size)) {
             sync_pane_sizes(app);
+            char msg[48];
+            snprintf(msg, sizeof(msg), "Font: %.1f pt", app->font.base_pt_size);
+            show_toast(app, msg);
         }
         break;
     case TERM_ACTION_RELOAD_CONFIG: {
@@ -776,7 +993,7 @@ static void handle_action(TermApp *app, TermAction act)
                               app->win.display_scale);
             sync_all_pane_colors(app);
             sync_pane_sizes(app);
-            renderer_invalidate(&app->rs);
+            show_toast(app, "✓ Config Reloaded");
         }
         break;
     }
@@ -784,7 +1001,9 @@ static void handle_action(TermApp *app, TermAction act)
         const char *next = config_next_theme_name(app->cfg.theme);
         if (config_apply_theme(&app->cfg, next)) {
             sync_all_pane_colors(app);
-            renderer_invalidate(&app->rs);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "Theme: %s", app->cfg.theme);
+            show_toast(app, msg);
         }
         break;
     }
@@ -806,6 +1025,8 @@ static void handle_action(TermApp *app, TermAction act)
         if (p && p->term) {
             terminal_clear_scrollback(p->term);
             p->scrollback_offset = 0;
+            p->scroll_sub_y = 0.0f;
+            motion_scroll_reset(&p->smooth_scroll);
             p->sel.active = false;
             p->sel.has_selection = false;
             p->dirty = true;
@@ -822,6 +1043,9 @@ static void handle_action(TermApp *app, TermAction act)
                 terminal_set_cell_size(p->term, app->font.cell_w, app->font.cell_h);
             }
             p->scrollback_offset = 0;
+            p->scroll_sub_y = 0.0f;
+            motion_scroll_reset(&p->smooth_scroll);
+            motion_cursor_reset(&p->smooth_cursor);
             p->sel.active = false;
             p->sel.has_selection = false;
             p->last_bell_count = terminal_bell_count(p->term);
@@ -842,6 +1066,7 @@ static void handle_action(TermApp *app, TermAction act)
         if (workspace_toggle_zoom(&app->ws)) {
             input_reset_layout_refs(&app->input);
             sync_pane_sizes(app);
+            show_toast(app, workspace_is_zoomed(&app->ws) ? "Pane Zoomed" : "Split Restored");
         }
         break;
     case TERM_ACTION_NEW_WINDOW: {
@@ -851,6 +1076,20 @@ static void handle_action(TermApp *app, TermAction act)
         spawn_new_window(wd);
         break;
     }
+    case TERM_ACTION_WIN_CLOSE:
+        if (app->cfg.confirm_close_running && any_pane_running(&app->ws)) {
+            if (!confirm_close_running(&app->win, true)) {
+                break;
+            }
+        }
+        app->running = false;
+        break;
+    case TERM_ACTION_WIN_MINIMIZE:
+        window_minimize(&app->win);
+        break;
+    case TERM_ACTION_WIN_TOGGLE_MAXIMIZE:
+        window_toggle_maximize(&app->win);
+        break;
     case TERM_ACTION_NONE:
         break;
     }
@@ -876,7 +1115,23 @@ static void dispatch_event(TermApp *app, const SDL_Event *ev)
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        update_frame_interval(app);
         handle_resize(app);
+        break;
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        update_frame_interval(app);
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (app->input.hover_tl_group || app->input.hover_tl_idx != TERM_TL_NONE ||
+            app->input.hover_tab_idx != -1 || app->input.hover_tab_close_idx != -1 ||
+            app->input.hover_tab_plus) {
+            app->input.hover_tl_group = false;
+            app->input.hover_tl_idx = TERM_TL_NONE;
+            app->input.hover_tab_idx = -1;
+            app->input.hover_tab_close_idx = -1;
+            app->input.hover_tab_plus = false;
+            renderer_invalidate(&app->rs);
+        }
         break;
     case SDL_EVENT_WINDOW_EXPOSED:
         renderer_invalidate(&app->rs);
@@ -1087,7 +1342,7 @@ int main(int argc, char **argv)
     bool sdl_inited = false;
     bool ttf_inited = false;
 
-    if (!SDL_SetAppMetadata("Native Terminal", "0.7.0",
+    if (!SDL_SetAppMetadata("Native Terminal", "0.8.0",
                             "io.github.mahdi_hajizadh.Terminal")) {
         fprintf(stderr, "terminal: SDL_SetAppMetadata warning: %s\n", SDL_GetError());
     }
@@ -1118,9 +1373,14 @@ int main(int argc, char **argv)
     }
 
     const char *init_title = (cli.title && cli.title[0] != '\0') ? cli.title : "Native Terminal";
-    if (!window_create(&app.win, init_title, app.cfg.window_width, app.cfg.window_height)) {
+    if (!window_create_ex(&app.win, init_title, app.cfg.window_width, app.cfg.window_height,
+                          app.cfg.integrated_titlebar)) {
         goto cleanup;
     }
+    if (app.cfg.integrated_titlebar) {
+        window_set_hit_test(&app.win, window_hit_test_cb, &app);
+    }
+    update_frame_interval(&app);
     (void)SDL_SetWindowOpacity(app.win.window, app.cfg.opacity);
 
     if (!font_init(&app.font, app.win.renderer, app.cfg.font_path,
@@ -1181,7 +1441,8 @@ int main(int argc, char **argv)
     }
 
     Uint64 last_render_ms = SDL_GetTicks();
-    TermRenderOverlays ov = make_overlays(&app);
+    app.last_step_ns = SDL_GetTicksNS();
+    TermRenderOverlays ov = make_overlays(&app, last_render_ms);
     renderer_draw_workspace(&app.rs, &app.win, &app.font, &app.ws, &app.cfg,
                             &app.search, &ov, last_render_ms);
 
@@ -1194,6 +1455,7 @@ int main(int argc, char **argv)
         Uint64 now = SDL_GetTicks();
         renderer_update_blink(&app.rs, &app.ws, &app.cfg, now);
 
+        bool anim_active = renderer_any_animation_active(&app.ws, &app.cfg, &app.toast, now);
         bool want_draw = renderer_needs_draw(&app.rs, &app.ws, &app.win, &app.cfg, now);
 
         bool any_paste_pending = false;
@@ -1207,21 +1469,26 @@ int main(int argc, char **argv)
         }
 
         SDL_Event ev;
-        if (!app.io_wakeup && !more_data && !any_paste_pending && !want_draw) {
+        if (!app.io_wakeup && !more_data && !any_paste_pending && !want_draw && !anim_active) {
             int timeout_ms = renderer_next_timeout_ms(&app.rs, &app.ws, &app.cfg, now);
             if (timeout_ms < 0) {
                 if (!SDL_WaitEvent(&ev)) break;
+                app.last_step_ns = SDL_GetTicksNS();
                 dispatch_event(&app, &ev);
             } else if (timeout_ms > 0) {
-                if (SDL_WaitEventTimeout(&ev, timeout_ms)) dispatch_event(&app, &ev);
+                if (SDL_WaitEventTimeout(&ev, timeout_ms)) {
+                    app.last_step_ns = SDL_GetTicksNS();
+                    dispatch_event(&app, &ev);
+                }
             }
         } else if (!app.io_wakeup && !more_data && paste_stalled) {
             if (SDL_WaitEventTimeout(&ev, 5)) dispatch_event(&app, &ev);
             paste_stalled = false;
-        } else if (want_draw && !app.io_wakeup && !more_data && !any_paste_pending) {
+        } else if ((want_draw || anim_active) && !app.io_wakeup && !more_data && !any_paste_pending) {
             Uint64 elapsed = now - last_render_ms;
-            if (elapsed < TERM_FRAME_INTERVAL_MS) {
-                int timeout = (int)(TERM_FRAME_INTERVAL_MS - elapsed);
+            Uint64 interval = (Uint64)app.frame_interval_ms;
+            if (elapsed < interval) {
+                int timeout = (int)(interval - elapsed);
                 if (SDL_WaitEventTimeout(&ev, timeout)) dispatch_event(&app, &ev);
             }
         }
@@ -1288,11 +1555,20 @@ int main(int argc, char **argv)
 
         if (!app.running) break;
 
+        Uint64 now_ns = SDL_GetTicksNS();
+        float dt_sec = (now_ns > app.last_step_ns)
+                           ? (float)((double)(now_ns - app.last_step_ns) * 1e-9)
+                           : 0.0f;
+        if (dt_sec > MOTION_MAX_DT_SEC) dt_sec = MOTION_MAX_DT_SEC;
+        app.last_step_ns = now_ns;
+
         now = SDL_GetTicks();
+        (void)step_animations(&app, now, dt_sec);
         renderer_update_blink(&app.rs, &app.ws, &app.cfg, now);
         if (renderer_needs_draw(&app.rs, &app.ws, &app.win, &app.cfg, now)) {
-            if (now - last_render_ms >= TERM_FRAME_INTERVAL_MS || !more_data) {
-                ov = make_overlays(&app);
+            Uint64 interval = (Uint64)app.frame_interval_ms;
+            if (now - last_render_ms >= interval || !more_data) {
+                ov = make_overlays(&app, now);
                 renderer_draw_workspace(&app.rs, &app.win, &app.font, &app.ws, &app.cfg,
                                         &app.search, &ov, now);
                 last_render_ms = now;

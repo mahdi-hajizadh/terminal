@@ -1154,7 +1154,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
                 if (csi->param_count == 0 ||
                     !csi->params[0].present ||
                     csi->params[0].value == 0) {
-                    static const char xtv[] = "\x1bP>|terminal 0.7.0\x1b\\";
+                    static const char xtv[] = "\x1bP>|terminal 0.8.0\x1b\\";
                     send_reply(t, xtv, sizeof(xtv) - 1);
                 }
             }

@@ -480,7 +480,7 @@ static void test_spawn_ex_working_dir_and_cwd(void)
     send_all(io, cmd);
 
     char needle[700];
-    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.7.0__", expected);
+    snprintf(needle, sizeof(needle), "__PWD=%s__VER=0.8.0__", expected);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
 
     /* Verify pty_child_cwd tracks cd changes live */
@@ -731,7 +731,7 @@ static void test_spawn_ex_exec_argv(void)
 
     char needle[768];
     snprintf(needle, sizeof(needle),
-             "__T=xterm-256color__C=truecolor__P=terminal__V=0.7.0__D=%s__",
+             "__T=xterm-256color__C=truecolor__P=terminal__V=0.8.0__D=%s__",
              expected_wd);
     out_len = 0;
     out[0] = '\0';
@@ -803,7 +803,7 @@ static void test_spawn_ex_fish_xdg_data_dirs(void)
     out[0] = '\0';
     char needle[1400];
     snprintf(needle, sizeof(needle),
-             "__XDG=%s:/usr/local/share:/usr/share__VER=0.7.0__",
+             "__XDG=%s:/usr/local/share:/usr/share__VER=0.8.0__",
              expected_fish_dir);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
     wait_for_eof(io, 5000);
@@ -821,7 +821,7 @@ static void test_spawn_ex_fish_xdg_data_dirs(void)
     out_len = 0;
     out[0] = '\0';
     snprintf(needle, sizeof(needle),
-             "__XDG=%s:/custom/data:/opt/share__VER=0.7.0__",
+             "__XDG=%s:/custom/data:/opt/share__VER=0.8.0__",
              expected_fish_dir);
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len, needle, 5000, NULL));
     wait_for_eof(io, 5000);
@@ -944,7 +944,7 @@ static void test_spawn_ex_cli_toolkit(void)
     size_t out_len = 0;
     out[0] = '\0';
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len,
-                          "__TK=1__VER=0.7.0__", 5000, NULL));
+                          "__TK=1__VER=0.8.0__", 5000, NULL));
     wait_for_eof(io, 5000);
     io_thread_stop_and_join(io);
     int status = pty_close_and_reap(pty, 1000);
@@ -961,7 +961,7 @@ static void test_spawn_ex_cli_toolkit(void)
     out_len = 0;
     out[0] = '\0';
     CHECK(wait_for_substr(io, out, sizeof(out), &out_len,
-                          "__TK=UNSET__VER=0.7.0__", 5000, NULL));
+                          "__TK=UNSET__VER=0.8.0__", 5000, NULL));
     wait_for_eof(io, 5000);
     io_thread_stop_and_join(io);
     status = pty_close_and_reap(pty, 1000);

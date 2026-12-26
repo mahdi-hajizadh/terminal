@@ -2,7 +2,10 @@
 
 A standalone native Linux x86-64 graphical terminal emulator written in C17 with two narrow NASM assembly modules (`syscall.asm` and `scan.asm`), using SDL3, SDL3_ttf, FriBidi, HarfBuzz, libpng, and zlib. Also builds and installs the embeddable `libterminal.so` shared engine library with `pkg-config` (`terminal.pc`).
 
-## Features (v0.7.0)
+## Features (v0.8.0)
+
+- **Fluid 120Hz macOS-class UI & integrated titlebar:** Unified borderless headerbar (`integrated_titlebar = true`) with native Wayland hit-test resize edges (`6px` border, disabled when maximized) and draggable title region, anti-aliased macOS traffic-light buttons (close/minimize/maximize with hover glyphs), rounded tab pills with elevated active pill + `+`/`×`/drag-reorder, adaptive display refresh pacing (`8 ms` at 120Hz, `0.00%` idle CPU via `SDL_WaitEvent`), subtle hairline window outline, top ambient depth gradient, and inactive split-pane dimming (`inactive_pane_dim = 0.12`)
+- **Smooth cursor glide, momentum scrollback & floating tactile overlays:** Frame-rate-independent 120Hz cursor glide (`smooth_cursor = true`) with rounded pill + 2-layer accent glow halo, sub-pixel momentum scrollback (`smooth_scroll = true`) with fractional trackpad deltas and fading `6px` pill overlay scrollbar, anti-aliased `SDL_RenderGeometry` vector UI primitives (`motion.c`), bottom-right floating glass toasts (`Copy`, `Theme`, `Font Zoom`, `Config Reload`, `Zoom Pane`), and shadowed rounded floating Search Bar, Context Menu, Zoom Badge, and Inspector HUD
 
 - **Zero-config Modern CLI Toolkit & Nerd Font fallback:** Automatic integration (`cli_toolkit = true`, `TERMINAL_CLI_TOOLKIT=1`) for **`yazi`** (`y()` cwd-on-exit wrapper), **`starship`** (rounded pill caps `U+E0B4..U+E0B7` + preserved `OSC 133`/`OSC 7` hooks), **`eza`** (`ls`/`ll`/`la`/`lt` with icons & hyperlinks), **`bat`** (`catp` + `MANPAGER`), **`zoxide`** (`z`/`zi`), and **`fzf`** (dark palette + `bat`/`eza` previews + shell keybindings) across Bash, Zsh, and Fish; automatic `SymbolsNerdFontMono-Regular.ttf` fallback rendering via the GPU glyph atlas (scaled without clipping) and exact pixel-geometry reporting (`TIOCSWINSZ` `ws_xpixel`/`ws_ypixel`, `CSI 14 t`, `CSI 16 t`) for native Yazi Kitty Graphics image previews
 - **Grapheme clusters (`?2027`) & full-color emoji:** Lazy bounded deduplicated grapheme store (`4096` clusters × `8` codepoints) supporting ZWJ sequences (`👨‍👩‍👧‍👦`), Regional Indicator flags (`🇮🇷`), skin tones (`👍🏽`), and VS16 width promotion (`❤️`); un-tinted `NotoColorEmoji.ttf` 256-entry RGBA texture LRU cache (`color_emoji = true`) with full UTF-8 copy via `terminal_cell_utf8()`
@@ -14,11 +17,11 @@ A standalone native Linux x86-64 graphical terminal emulator written in C17 with
 - **Desktop notifications (`OSC 9`/`777`) & progress bar (`OSC 9;4`):** Control-stripped, capped notifications via rate-limited (1000 ms) double-fork `notify-send --` (`desktop_notifications = true`) and a crisp 3 px top-edge pane progress bar (normal/error/paused/animated indeterminate)
 - **Ghostty-style CLI:** `-e`/`--command`, `-d`/`--working-directory`, `-t`/`--title`, `-c`/`--config-file`, `--theme`, `--font-size`, `--opacity`, `--list-themes`/`+list-themes`, `--show-config`/`+show-config`, `--validate-config`/`+validate-config`, `-h`/`--help`, `-v`/`--version`; direct `exec_argv` execution via async-signal-safe PATH lookup without an intermediate shell
 - **Built-in Terminal Inspector (`Ctrl+Shift+I`):** Semi-transparent live HUD panel showing active pane grid, scrollback, cursor, modes (`DECCKM`, `DECTCEM`, `ALT`, `BP`, `MOUSE`, `SGR`, `FOCUS`, `SYNC`, `REV`, `KITTY_KBD`, `GRAPHEME(?2027)`, `DECSLRM(?69)`), `Progress` state, CWD, exit code, theme/font/DPI scale, GPU atlas usage, Kitty graphics counts/memory, and bell status
-- **Zero-config shell integration & CWD inheritance:** Automatic Bash (`bash-init.sh` via `--rcfile`), Zsh (`zsh/.zshrc` via `ZDOTDIR` + `TERMINAL_ORIG_ZDOTDIR`), and Fish (`fish/vendor_conf.d/terminal-shell-integration.fish` via `XDG_DATA_DIRS`) integration preserving user startup files; `OSC 7` URL-decoded CWD tracking (with `/proc/<pgrp>/cwd` fallback) inherited by new tabs/splits/windows; `TERM_PROGRAM=terminal`, `TERM_PROGRAM_VERSION=0.7.0`, prompt jumping (`Ctrl+Shift+Up`/`Down`), and running-command close confirmation (`confirm_close_running`)
+- **Zero-config shell integration & CWD inheritance:** Automatic Bash (`bash-init.sh` via `--rcfile`), Zsh (`zsh/.zshrc` via `ZDOTDIR` + `TERMINAL_ORIG_ZDOTDIR`), and Fish (`fish/vendor_conf.d/terminal-shell-integration.fish` via `XDG_DATA_DIRS`) integration preserving user startup files; `OSC 7` URL-decoded CWD tracking (with `/proc/<pgrp>/cwd` fallback) inherited by new tabs/splits/windows; `TERM_PROGRAM=terminal`, `TERM_PROGRAM_VERSION=0.8.0`, prompt jumping (`Ctrl+Shift+Up`/`Down`), and running-command close confirmation (`confirm_close_running`)
 - **Persian / Arabic BiDi & programming ligatures:** FriBidi logical/visual reordering (`v2l`/`l2v` bijective maps, zero-overhead fast path on pure LTR/ASCII/CJK lines, atomic wide-char pairs), HarfBuzz shaping via SDL3_ttf (`TTF_SetFontDirection`), dedicated `NotoNaskhArabic` faces with fallback, shaped Persian tab titles, visual cursor mapping, BiDi-aware selection copy, and LTR programming operator ligatures (`bidi_analyze_line_ex`, configurable via `ligatures = true`)
-- **Expanded VT / XTerm protocol:** `XTGETTCAP` (`DCS + q`), `DECSLRM` (`?69` left/right margins), `DECRQM` (`CSI ? Ps $ p`, `CSI Ps $ p`), `CSI 14 t` / `CSI 16 t` / `CSI 18 t`, `DECSCNM` (`?5`), visual bell flash (`bell_visual`, monotonic `BEL` counter), `DECSCUSR`, programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS`, `DECSTR`, `DECALN`, `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION` (`terminal 0.7.0`), mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026`), `OSC 4`/`8`/`10`/`11`/`12`/`52`/`133`, SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough, undercurl & colored underlines (`SGR 4:0..5`, `58`/`59`), and 16/256/24-bit RGB colors
+- **Expanded VT / XTerm protocol:** `XTGETTCAP` (`DCS + q`), `DECSLRM` (`?69` left/right margins), `DECRQM` (`CSI ? Ps $ p`, `CSI Ps $ p`), `CSI 14 t` / `CSI 16 t` / `CSI 18 t`, `DECSCNM` (`?5`), visual bell flash (`bell_visual`, monotonic `BEL` counter), `DECSCUSR`, programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT`), `RIS`, `DECSTR`, `DECALN`, `HPA`/`HPR`/`VPR`, `DA2`, `XTVERSION` (`terminal 0.8.0`), mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1006`; `Shift` bypasses for selection), focus reporting (`?1004`), synchronized output (`?2026`), `OSC 4`/`8`/`10`/`11`/`12`/`52`/`133`, SGR bold/dim/italic/underline/blink/inverse/hidden/strikethrough, undercurl & colored underlines (`SGR 4:0..5`, `58`/`59`), and 16/256/24-bit RGB colors
 - **SSE2 hot-path scanner & verified throughput:** `terminal_scan_ascii` speeds up printable-ASCII runs >= 16 bytes by 3.4x–7.1x over scalar C at `-O2`; full engine throughput (`bench_throughput`) hits ~82.4 MiB/s plain ASCII, ~123.8 MiB/s dense TrueColor SGR, and ~11.8 ms 10k-line reflow (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md))
-- **Embeddable `libterminal.so`:** PIC-clean shared engine library (`libterminal.so.0.7.0`, `SONAME libterminal.so.0`, zero `TEXTREL`, `GNU_STACK RW`) installed with `include/terminal/*.h` and `pkgconfig/terminal.pc`
+- **Embeddable `libterminal.so`:** PIC-clean shared engine library (`libterminal.so.0.8.0`, `SONAME libterminal.so.0`, zero `TEXTREL`, `GNU_STACK RW`) installed with `include/terminal/*.h` and `pkgconfig/terminal.pc`
 - **Configuration, custom keybinds & 15 themes:** XDG `config.ini` with 15 built-in themes (`charcoal`, `dracula`, `gruvbox`, `tokyo-night`, `light`, `catppuccin-mocha`, `nord`, `one-dark`, `solarized-dark`, `rose-pine`, `kanagawa`, `everforest`, `ayu-dark`, `monokai-pro`, `github-dark`), live `Ctrl+Alt+T` theme cycling, Ghostty-style `keybind = ...` remapping & `noop` unbinding (up to 64 rules), `window_width`/`window_height`, `tab_bar_style`, `bell_visual`, `desktop_notifications`, `detect_urls`, `color_emoji`, per-color `#RRGGBB` overrides, window `opacity`, `bold_is_bright`, safe clamping, and live reload (`Ctrl+Shift+R`)
 - **Native POSIX PTY & paste safety:** Non-blocking `poll()` + `eventfd()` I/O thread per pane with bounded 256 KiB ring buffers, wakeup coalescing, 0% idle CPU (blink/visual bell/indeterminate progress inactive), paste control-byte stripping, bracketed paste (`?2004`), and multi-line unbracketed paste confirmation
 
@@ -41,14 +44,14 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Runs all 12 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `graphics`, `url`, `config`, `cli`, `pty`, and `sprites`.
+Runs all 13 test suites: `asm`, `utf8`, `parser`, `screen`, `reflow`, `bidi`, `graphics`, `url`, `config`, `cli`, `pty`, `sprites`, and `motion`.
 
 Verify non-executable stack (`RW`) and zero text relocations on `libterminal.so`:
 
 ```bash
 readelf -lW build/terminal | grep GNU_STACK
-readelf -lW build/libterminal.so.0.7.0 | grep GNU_STACK
-readelf -d build/libterminal.so.0.7.0 | grep TEXTREL  # empty
+readelf -lW build/libterminal.so.0.8.0 | grep GNU_STACK
+readelf -d build/libterminal.so.0.8.0 | grep TEXTREL  # empty
 ```
 
 ### Release (`-O2`) & Benchmarks
@@ -150,6 +153,10 @@ font_size = 15.0                   # clamped 6.0..72.0
 window_width = 920                 # clamped 320..3840
 window_height = 580                # clamped 200..2160
 tab_bar_style = auto               # auto (show when >1 tab), always, never
+integrated_titlebar = true         # unified borderless headerbar + traffic lights
+smooth_cursor = true               # 120Hz exponential cursor glide + soft glow
+smooth_scroll = true               # sub-pixel momentum scroll + overlay scrollbar
+inactive_pane_dim = 0.12           # dim veil on unfocused split panes (0.0..0.6)
 opacity = 1.0                      # window opacity, clamped 0.25..1.0
 padding_x = 8                      # clamped 0..64
 padding_y = 6                      # clamped 0..64
@@ -183,7 +190,7 @@ theme = charcoal
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Release `-O2` end-to-end throughput (`bench_throughput`) and SSE2 scanner microbenchmark (`bench_scan`) results
 - [docs/ABI.md](docs/ABI.md) — System V AMD64 & syscall ABI notes and SSE2 `terminal_scan_ascii` algorithm
 
-## Known Limitations (v0.7.0)
+## Known Limitations (v0.8.0)
 
 - No Sixel graphics, audible bell, or GUI settings panel (configured via `config.ini` + `Ctrl+Shift+R`).
 

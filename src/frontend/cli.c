@@ -256,5 +256,5 @@ void cli_print_version(FILE *out)
     if (out == NULL) {
         return;
     }
-    fputs("terminal 0.7.0\n", out);
+    fputs("terminal 0.8.0\n", out);
 }

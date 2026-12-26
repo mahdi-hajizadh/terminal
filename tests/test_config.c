@@ -69,11 +69,15 @@ static void test_defaults(void)
     CHECK(cfg.desktop_notifications == true);
     CHECK(cfg.detect_urls == true);
     CHECK(cfg.color_emoji == true);
+    CHECK(cfg.smooth_cursor == true);
+    CHECK(cfg.smooth_scroll == true);
+    CHECK(cfg.integrated_titlebar == true);
     CHECK(cfg.tab_bar_style == TERM_TAB_BAR_AUTO);
     CHECK(cfg.window_width == TERM_CFG_DEFAULT_WINDOW_WIDTH);
     CHECK(cfg.window_height == TERM_CFG_DEFAULT_WINDOW_HEIGHT);
     CHECK(cfg.keybind_count == 0);
     CHECK(float_near(cfg.opacity, 1.0f));
+    CHECK(float_near(cfg.inactive_pane_dim, TERM_CFG_DEFAULT_INACTIVE_DIM));
     CHECK(cfg.shell[0] == '\0');
     CHECK(strcmp(cfg.theme, "charcoal") == 0);
     CHECK(cfg.bg == 0x181A1Fu);
@@ -442,6 +446,46 @@ static void test_booleans_strings_and_clamping(void)
     CHECK(cfg.cli_toolkit == false);
     CHECK(config_parse_string(&cfg, "cli_toolkit = YES\n"));
     CHECK(cfg.cli_toolkit == true);
+
+    /* v0.8.0 fluid UI/UX options */
+    CHECK(config_parse_string(&cfg,
+        "smooth_cursor = false\n"
+        "smooth_scroll = no\n"
+        "integrated_titlebar = 0\n"
+        "inactive_pane_dim = 0.25\n"));
+    CHECK(cfg.smooth_cursor == false);
+    CHECK(cfg.smooth_scroll == false);
+    CHECK(cfg.integrated_titlebar == false);
+    CHECK(float_near(cfg.inactive_pane_dim, 0.25f));
+
+    CHECK(config_parse_string(&cfg,
+        "smooth_cursor = yes\n"
+        "smooth_scroll = 1\n"
+        "integrated_titlebar = TRUE\n"
+        "smooth_cursor = maybe\n"
+        "smooth_scroll = nope\n"
+        "integrated_titlebar = invalid\n"));
+    CHECK(cfg.smooth_cursor == true);
+    CHECK(cfg.smooth_scroll == true);
+    CHECK(cfg.integrated_titlebar == true);
+
+    /* inactive_pane_dim clamping & invalid/non-finite float rejection */
+    CHECK(config_parse_string(&cfg, "inactive_pane_dim = -0.2\n"));
+    CHECK(float_near(cfg.inactive_pane_dim, TERM_CFG_MIN_INACTIVE_DIM));
+    CHECK(config_parse_string(&cfg, "inactive_pane_dim = 0.95\n"));
+    CHECK(float_near(cfg.inactive_pane_dim, TERM_CFG_MAX_INACTIVE_DIM));
+    CHECK(config_parse_string(&cfg, "inactive_pane_dim = 0.33\n"));
+    CHECK(config_parse_string(&cfg,
+        "inactive_pane_dim = nan\n"
+        "inactive_pane_dim = inf\n"
+        "inactive_pane_dim = -inf\n"
+        "inactive_pane_dim = nope\n"
+        "inactive_pane_dim = 0.2px\n"));
+    CHECK(float_near(cfg.inactive_pane_dim, 0.33f));
+    CHECK(config_parse_string(&cfg, "inactive_pane_dim = 1e309\n"));
+    CHECK(float_near(cfg.inactive_pane_dim, TERM_CFG_MAX_INACTIVE_DIM));
+    CHECK(config_parse_string(&cfg, "inactive_pane_dim = -1e309\n"));
+    CHECK(float_near(cfg.inactive_pane_dim, TERM_CFG_MIN_INACTIVE_DIM));
 }
 
 static void test_keybinds(void)
@@ -787,6 +831,10 @@ static void test_list_themes_and_effective_roundtrip(void)
         "bold_is_bright = true\n"
         "bell_visual = false\n"
         "tab_bar_style = always\n"
+        "integrated_titlebar = false\n"
+        "smooth_cursor = false\n"
+        "smooth_scroll = false\n"
+        "inactive_pane_dim = 0.27\n"
         "window_width = 1440\n"
         "window_height = 900\n"
         "opacity = 0.85\n"
@@ -844,6 +892,10 @@ static void test_list_themes_and_effective_roundtrip(void)
     CHECK(src.bold_is_bright == dst.bold_is_bright);
     CHECK(src.bell_visual == dst.bell_visual);
     CHECK(src.tab_bar_style == dst.tab_bar_style);
+    CHECK(src.integrated_titlebar == dst.integrated_titlebar);
+    CHECK(src.smooth_cursor == dst.smooth_cursor);
+    CHECK(src.smooth_scroll == dst.smooth_scroll);
+    CHECK(float_near(src.inactive_pane_dim, dst.inactive_pane_dim));
     CHECK(src.window_width == dst.window_width);
     CHECK(src.window_height == dst.window_height);
     CHECK(float_near(src.opacity, dst.opacity));

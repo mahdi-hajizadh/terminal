@@ -786,7 +786,7 @@ static void test_v02_protocol_and_modes(void)
     CHECK(strcmp(sink.reply_buf, "\x1b[>0;10;1c") == 0);
     sink.reply_len = 0;
     feed_str(t, "\x1b[>0q");
-    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.8.0\x1b\\") == 0);
 
     /* DECALN (ESC # 8) */
     feed_str(t, "\x1b[2;4r\x1b[3;5H\x1b#8");
@@ -1413,15 +1413,15 @@ static void test_v07_features(void)
     TestSink sink = {0};
     Terminal *t = make_term(24, 6, 50, &sink);
 
-    /* 1. XTVERSION 0.7.0 */
+    /* 1. XTVERSION 0.8.0 */
     sink.reply_len = 0;
     sink.reply_buf[0] = '\0';
     feed_str(t, "\x1b[>0q");
-    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.8.0\x1b\\") == 0);
     sink.reply_len = 0;
     sink.reply_buf[0] = '\0';
     feed_str(t, "\x1b[>q");
-    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.7.0\x1b\\") == 0);
+    CHECK(strcmp(sink.reply_buf, "\x1bP>|terminal 0.8.0\x1b\\") == 0);
 
     /* 2. CSI 14 t & CSI 16 t default cell size (8 x 16) */
     sink.reply_len = 0;

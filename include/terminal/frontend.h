@@ -9,6 +9,7 @@
 #include "terminal/bidi.h"
 #include "terminal/config.h"
 #include "terminal/graphics.h"
+#include "terminal/motion.h"
 #include "terminal/pty.h"
 #include "terminal/sprites.h"
 #include "terminal/terminal.h"
@@ -28,17 +29,27 @@ extern "C" {
 #define TERM_EMOJI_CACHE_CAP      256u
 #define TERM_EMOJI_CACHE_BUCKETS  512u
 #define TERM_GFX_CACHE_CAP        256u
-#define TERM_FRAME_INTERVAL_MS    16u
-#define TERM_CURSOR_BLINK_MS      530u
-#define TERM_SYNC_TIMEOUT_MS      200u
-#define TERM_BELL_FLASH_MS        120u
+#define TERM_FRAME_INTERVAL_MS      16u
+#define TERM_FRAME_INTERVAL_120_MS  8u
+#define TERM_CURSOR_BLINK_MS        530u
+#define TERM_SYNC_TIMEOUT_MS        200u
+#define TERM_BELL_FLASH_MS          120u
+#define TERM_TOAST_DURATION_MS      1600u
 #define TERM_NOTIFY_MIN_INTERVAL_MS 1000u
-#define TERM_MAX_TABS             16
-#define TERM_MAX_TOTAL_PANES      64
-#define TERM_TAB_BAR_LOGICAL_H    28
-#define TERM_SEARCH_BAR_LOGICAL_H 30
-#define TERM_SEARCH_MAX_QUERY     255
-#define TERM_CTX_MENU_COUNT       11
+#define TERM_MAX_TABS               16
+#define TERM_MAX_TOTAL_PANES        64
+#define TERM_TAB_BAR_LOGICAL_H      28
+#define TERM_HEADER_BAR_LOGICAL_H   38
+#define TERM_RESIZE_BORDER_LOGICAL  6
+#define TERM_SEARCH_BAR_LOGICAL_H   36
+#define TERM_SEARCH_MAX_QUERY       255
+#define TERM_CTX_MENU_COUNT         11
+
+/* Traffic-light button indices in integrated macOS-style headerbar */
+#define TERM_TL_NONE                (-1)
+#define TERM_TL_CLOSE               0
+#define TERM_TL_MINIMIZE            1
+#define TERM_TL_MAXIMIZE            2
 
 /* Glyph style bits for font caches */
 #define TERM_FONT_STYLE_BOLD   (1u << 0)
@@ -244,11 +255,23 @@ typedef struct {
     int log_w;
     int log_h;
     float display_scale;
+    bool integrated_titlebar;
     bool active;
     bool focused;
+    char title[TERM_MAX_TITLE_BYTES + 1];
 } TermWindow;
 
 bool window_create(TermWindow *win, const char *title, int init_w, int init_h);
+bool window_create_ex(TermWindow *win,
+                      const char *title,
+                      int init_w,
+                      int init_h,
+                      bool integrated_titlebar);
+void window_set_hit_test(TermWindow *win, SDL_HitTest callback, void *user);
+float window_refresh_hz(const TermWindow *win);
+bool window_is_maximized(const TermWindow *win);
+void window_toggle_maximize(TermWindow *win);
+void window_minimize(TermWindow *win);
 void window_update_metrics(TermWindow *win);
 void window_set_cursor_kind(TermWindow *win, TermCursorKind kind);
 void window_set_pointer_cursor(TermWindow *win, bool pointer);
@@ -322,6 +345,9 @@ typedef struct TermPane {
     TermPasteQueue paste;
     int scrollback_offset;
     int scrollback_cap;
+    float scroll_sub_y;
+    TermSmoothCursor smooth_cursor;
+    TermSmoothScroll smooth_scroll;
     char title[TERM_MAX_TITLE_BYTES + 1];
     bool dirty;
     bool eof_reached;
@@ -385,6 +411,10 @@ typedef struct {
 } TermWorkspace;
 
 typedef struct {
+    bool integrated;
+    SDL_Rect tl_group_rect;
+    SDL_Rect tl_rects[3];
+    SDL_Rect title_rect;
     SDL_Rect plus_rect;
     SDL_Rect tab_rects[TERM_MAX_TABS];
     SDL_Rect close_rects[TERM_MAX_TABS];
@@ -428,9 +458,17 @@ bool layout_hit_divider(TermTab *tab,
                         int py,
                         TermLayoutNode **out_node,
                         bool *out_is_vertical);
+bool workspace_show_tab_pills(const TermWorkspace *ws,
+                              const TerminalAppConfig *cfg);
 int workspace_tab_bar_height(const TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
                              float display_scale);
+void workspace_tab_bar_layout_ex(const TermWorkspace *ws,
+                                 const TerminalAppConfig *cfg,
+                                 int px_w,
+                                 int tab_bar_h,
+                                 float display_scale,
+                                 TermTabBarLayout *out);
 void workspace_tab_bar_layout(const TermWorkspace *ws,
                               int px_w,
                               int tab_bar_h,
@@ -543,11 +581,19 @@ typedef struct {
     int hover_url_start_col;
     int hover_url_end_col;
     int hover_tab_close_idx;
+    int hover_tab_idx;
     bool hover_tab_plus;
+    bool hover_tl_group;
+    int hover_tl_idx;
     bool tab_drag_active;
     int dragging_tab_idx;
     bool inspector_open;
     const TermContextMenu *ctx_menu;
+    bool toast_active;
+    const char *toast_text;
+    uint32_t toast_accent_rgb;
+    float toast_alpha;
+    float toast_slide_px;
 } TermRenderOverlays;
 
 void renderer_init(TermRenderState *rs);
@@ -556,6 +602,10 @@ void renderer_invalidate(TermRenderState *rs);
 void renderer_evict_pane_gfx(TermRenderState *rs, uint64_t pane_id);
 
 bool renderer_any_cursor_blink(TermWorkspace *ws, const TerminalAppConfig *cfg);
+bool renderer_any_animation_active(TermWorkspace *ws,
+                                   const TerminalAppConfig *cfg,
+                                   const TermToast *toast,
+                                   Uint64 now_ms);
 int renderer_next_timeout_ms(const TermRenderState *rs,
                              TermWorkspace *ws,
                              const TerminalAppConfig *cfg,
@@ -612,7 +662,10 @@ typedef enum {
     TERM_ACTION_CLEAR_SCROLLBACK,
     TERM_ACTION_RESET_TERMINAL,
     TERM_ACTION_ZOOM_PANE,
-    TERM_ACTION_NEW_WINDOW
+    TERM_ACTION_NEW_WINDOW,
+    TERM_ACTION_WIN_CLOSE,
+    TERM_ACTION_WIN_MINIMIZE,
+    TERM_ACTION_WIN_TOGGLE_MAXIMIZE
 } TermActionKind;
 
 typedef struct {
@@ -639,9 +692,12 @@ typedef struct {
     bool drag_divider_vertical;
     bool layout_dirty;
 
-    /* Tab bar hover & drag-to-reorder tracking */
+    /* Tab bar & integrated headerbar hover + drag-to-reorder tracking */
     int hover_tab_close_idx;
+    int hover_tab_idx;
     bool hover_tab_plus;
+    bool hover_tl_group;
+    int hover_tl_idx;
     int dragging_tab_idx;
     bool tab_drag_active;
     float drag_tab_start_x;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(terminal VERSION 0.7.0 LANGUAGES C ASM_NASM)
+project(terminal VERSION 0.8.0 LANGUAGES C ASM_NASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -98,6 +98,7 @@ if(TERMINAL_BUILD_SHARED AND NOT TERMINAL_FUZZ)
         include/terminal/config.h
         include/terminal/frontend.h
         include/terminal/graphics.h
+        include/terminal/motion.h
         include/terminal/parser.h
         include/terminal/pty.h
         include/terminal/screen.h
@@ -214,6 +215,17 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
     target_link_libraries(test_sprites PRIVATE ${TERMINAL_SDL_TARGETS} m)
     add_test(NAME sprites COMMAND test_sprites)
 
+    add_executable(test_motion tests/test_motion.c src/frontend/motion.c)
+    target_include_directories(test_motion PRIVATE include)
+    target_compile_definitions(test_motion PRIVATE _GNU_SOURCE)
+    target_compile_options(test_motion PRIVATE -Wall -Wextra -Wpedantic)
+    if(TERMINAL_SANITIZE)
+        target_compile_options(test_motion PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_motion PRIVATE -fsanitize=address,undefined)
+    endif()
+    target_link_libraries(test_motion PRIVATE ${TERMINAL_SDL_TARGETS} m)
+    add_test(NAME motion COMMAND test_motion)
+
     add_executable(terminal
         src/main.c
         src/frontend/cli.c
@@ -222,6 +234,7 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
         src/frontend/window.c
         src/frontend/font.c
         src/frontend/sprites.c
+        src/frontend/motion.c
         src/frontend/renderer.c
         src/frontend/input.c
     )
