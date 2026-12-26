@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(terminal VERSION 0.1.0 LANGUAGES C ASM_NASM)
+project(terminal VERSION 0.3.0 LANGUAGES C ASM_NASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,16 +10,24 @@ option(TERMINAL_FUZZ "Enable Clang libFuzzer target (fuzz_terminal)" OFF)
 option(TERMINAL_BUILD_APP "Build the SDL3 graphical terminal executable" ON)
 
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(BIDI_PKG REQUIRED IMPORTED_TARGET harfbuzz fribidi)
 
-add_library(termcore STATIC
+add_library(termasm OBJECT
     src/assembly/syscall.asm
     src/assembly/scan.asm
+)
+
+add_library(termcore STATIC
+    $<TARGET_OBJECTS:termasm>
     src/terminal/utf8.c
     src/terminal/parser.c
     src/terminal/screen.c
+    src/terminal/bidi.c
     src/terminal/terminal.c
 )
 target_include_directories(termcore PUBLIC include)
+target_link_libraries(termcore PUBLIC PkgConfig::BIDI_PKG)
 target_compile_definitions(termcore PUBLIC
     $<$<COMPILE_LANGUAGE:C>:_GNU_SOURCE>)
 target_compile_options(termcore PUBLIC
@@ -68,6 +76,24 @@ else()
     target_link_libraries(test_screen PRIVATE termcore)
     add_test(NAME screen COMMAND test_screen)
 
+    add_executable(test_reflow tests/test_reflow.c)
+    target_link_libraries(test_reflow PRIVATE termcore)
+    add_test(NAME reflow COMMAND test_reflow)
+
+    add_executable(test_bidi tests/test_bidi.c)
+    target_link_libraries(test_bidi PRIVATE termcore)
+    add_test(NAME bidi COMMAND test_bidi)
+
+    add_executable(test_config tests/test_config.c src/frontend/config.c)
+    target_include_directories(test_config PRIVATE include)
+    target_compile_definitions(test_config PRIVATE _GNU_SOURCE)
+    target_compile_options(test_config PRIVATE -Wall -Wextra -Wpedantic)
+    if(TERMINAL_SANITIZE)
+        target_compile_options(test_config PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(test_config PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME config COMMAND test_config)
+
     add_executable(test_pty tests/test_pty.c)
     target_link_libraries(test_pty PRIVATE termpty)
     add_test(NAME pty COMMAND test_pty)
@@ -86,13 +112,14 @@ if(TERMINAL_BUILD_APP AND NOT TERMINAL_FUZZ)
     if(SDL3_FOUND AND SDL3_ttf_FOUND)
         set(TERMINAL_SDL_TARGETS SDL3::SDL3 SDL3_ttf::SDL3_ttf)
     else()
-        find_package(PkgConfig REQUIRED)
         pkg_check_modules(SDL3_PKG REQUIRED IMPORTED_TARGET sdl3 sdl3-ttf)
         set(TERMINAL_SDL_TARGETS PkgConfig::SDL3_PKG)
     endif()
 
     add_executable(terminal
         src/main.c
+        src/frontend/config.c
+        src/frontend/layout.c
         src/frontend/window.c
         src/frontend/font.c
         src/frontend/renderer.c

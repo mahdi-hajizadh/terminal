@@ -31,6 +31,15 @@ struct Terminal {
     bool cursor_visible;  /* DECTCEM (?25) */
     bool bracketed_paste; /* ?2004 */
     bool insert_mode;     /* IRM (4) */
+    TermCursorStyle cursor_style; /* DECSCUSR */
+    TermMouseMode mouse_mode;     /* ?9 / ?1000 / ?1002 / ?1003 */
+    bool mouse_sgr;       /* ?1006 */
+    bool focus_events;    /* ?1004 */
+    bool sync_output;     /* ?2026 */
+
+    /* Programmable tab stops (length = tab_stop_cols) */
+    bool *tab_stops;
+    int tab_stop_cols;
 
     /* Character sets */
     uint8_t charset_g0;
@@ -56,6 +65,11 @@ static void sync_view(Terminal *t)
     t->view.bracketed_paste = t->bracketed_paste;
     t->view.alt_screen = t->alt_active;
     t->view.pending_wrap = sb->pending_wrap;
+    t->view.cursor_style = t->cursor_style;
+    t->view.mouse_mode = t->mouse_mode;
+    t->view.mouse_sgr = t->mouse_sgr;
+    t->view.focus_events = t->focus_events;
+    t->view.sync_output = t->sync_output;
     t->view.generation = t->generation;
     t->view.lines = sb->lines;
 }
@@ -141,6 +155,88 @@ static void send_reply(Terminal *t, const char *str, size_t len)
         t->config.reply(t->config.user, (const uint8_t *)str, len);
 }
 
+static void reset_tab_stops(Terminal *t)
+{
+    if (!t->tab_stops)
+        return;
+    for (int c = 0; c < t->tab_stop_cols; c++)
+        t->tab_stops[c] = (c > 0 && (c % 8) == 0);
+}
+
+static bool *alloc_resized_tab_stops(const Terminal *t, int new_cols)
+{
+    if (new_cols < 1)
+        return NULL;
+    bool *nt = calloc((size_t)new_cols, sizeof(bool));
+    if (!nt)
+        return NULL;
+    int copy = (t->tab_stop_cols < new_cols) ? t->tab_stop_cols : new_cols;
+    if (t->tab_stops && copy > 0)
+        memcpy(nt, t->tab_stops, (size_t)copy * sizeof(bool));
+    for (int c = copy; c < new_cols; c++)
+        nt[c] = (c > 0 && (c % 8) == 0);
+    return nt;
+}
+
+static bool resize_tab_stops(Terminal *t, int new_cols)
+{
+    bool *nt = alloc_resized_tab_stops(t, new_cols);
+    if (!nt)
+        return false;
+    free(t->tab_stops);
+    t->tab_stops = nt;
+    t->tab_stop_cols = new_cols;
+    return true;
+}
+
+static void tab_forward(Terminal *t, int count)
+{
+    ScreenBuffer *sb = t->active;
+    if (count <= 0)
+        return;
+    int col = sb->cursor_col;
+    for (int step = 0; step < count; step++) {
+        if (col >= sb->cols - 1)
+            break;
+        int next = sb->cols - 1;
+        for (int c = col + 1; c < sb->cols; c++) {
+            if (t->tab_stops && c < t->tab_stop_cols && t->tab_stops[c]) {
+                next = c;
+                break;
+            }
+        }
+        col = next;
+    }
+    sb->cursor_col = col;
+    sb->pending_wrap = false;
+    sb->has_base_cell = false;
+    t->generation++;
+}
+
+static void tab_backward(Terminal *t, int count)
+{
+    ScreenBuffer *sb = t->active;
+    if (count <= 0)
+        return;
+    int col = sb->cursor_col;
+    for (int step = 0; step < count; step++) {
+        if (col <= 0)
+            break;
+        int prev = 0;
+        for (int c = col - 1; c >= 0; c--) {
+            if (t->tab_stops && c < t->tab_stop_cols && t->tab_stops[c]) {
+                prev = c;
+                break;
+            }
+        }
+        col = prev;
+    }
+    sb->cursor_col = col;
+    sb->pending_wrap = false;
+    sb->has_base_cell = false;
+    t->generation++;
+}
+
 static void move_cursor_home(Terminal *t)
 {
     ScreenBuffer *sb = t->active;
@@ -219,17 +315,9 @@ static void on_execute(void *user, uint8_t ctrl)
             sb->cursor_col--;
         t->generation++;
         break;
-    case 0x09: /* HT (8-col tab stops) */
-        sb->pending_wrap = false;
-        sb->has_base_cell = false;
+    case 0x09: /* HT (programmable tab stops) */
         t->last_printed_cp = 0;
-        {
-            int next = ((sb->cursor_col / 8) + 1) * 8;
-            if (next >= sb->cols)
-                next = sb->cols - 1;
-            sb->cursor_col = next;
-        }
-        t->generation++;
+        tab_forward(t, 1);
         break;
     case 0x0A: /* LF */
     case 0x0B: /* VT */
@@ -266,10 +354,16 @@ static void full_reset(Terminal *t)
     t->cursor_visible = true;
     t->bracketed_paste = false;
     t->insert_mode = false;
+    t->cursor_style = TERM_CURSOR_BLOCK;
+    t->mouse_mode = TERM_MOUSE_NONE;
+    t->mouse_sgr = false;
+    t->focus_events = false;
+    t->sync_output = false;
     t->charset_g0 = CHARSET_ASCII;
     t->charset_g1 = CHARSET_ASCII;
     t->active_gl = 0;
     t->last_printed_cp = 0;
+    reset_tab_stops(t);
 
     t->alt_active = false;
     t->active = &t->primary;
@@ -294,6 +388,59 @@ static void full_reset(Terminal *t)
     memset(&t->alt.saved, 0, sizeof(t->alt.saved));
     memset(&t->alt.csi_saved, 0, sizeof(t->alt.csi_saved));
 
+    t->generation++;
+}
+
+static void soft_reset(Terminal *t)
+{
+    t->fg = TERM_COLOR_DEFAULT;
+    t->bg = TERM_COLOR_DEFAULT;
+    t->attrs = 0;
+    t->app_cursor_keys = false;
+    t->origin_mode = false;
+    t->auto_wrap = true;
+    t->cursor_visible = true;
+    t->insert_mode = false;
+    t->sync_output = false;
+    t->charset_g0 = CHARSET_ASCII;
+    t->charset_g1 = CHARSET_ASCII;
+    t->active_gl = 0;
+    t->last_printed_cp = 0;
+
+    ScreenBuffer *sb = t->active;
+    sb->scroll_top = 0;
+    sb->scroll_bottom = sb->rows - 1;
+    sb->pending_wrap = false;
+    sb->has_base_cell = false;
+    memset(&sb->saved, 0, sizeof(sb->saved));
+    memset(&sb->csi_saved, 0, sizeof(sb->csi_saved));
+    t->generation++;
+}
+
+static void screen_alignment_test(Terminal *t)
+{
+    ScreenBuffer *sb = t->active;
+    for (int r = 0; r < sb->rows; r++) {
+        TerminalLine *line = &sb->lines[r];
+        for (int c = 0; c < sb->cols; c++) {
+            TerminalCell *cell = &line->cells[c];
+            cell->codepoint = 'E';
+            cell->combining[0] = 0;
+            cell->combining[1] = 0;
+            cell->foreground = TERM_COLOR_DEFAULT;
+            cell->background = TERM_COLOR_DEFAULT;
+            cell->attributes = 0;
+            cell->width = 1;
+        }
+        line->wrapped = false;
+        line->dirty = true;
+    }
+    sb->scroll_top = 0;
+    sb->scroll_bottom = sb->rows - 1;
+    sb->cursor_row = 0;
+    sb->cursor_col = 0;
+    sb->pending_wrap = false;
+    sb->has_base_cell = false;
     t->generation++;
 }
 
@@ -322,6 +469,12 @@ static void on_esc_dispatch(void *user,
             t->active->cursor_col = 0;
             do_index(t);
             break;
+        case 'H': /* HTS */
+            if (t->tab_stops && t->active->cursor_col >= 0 &&
+                t->active->cursor_col < t->tab_stop_cols) {
+                t->tab_stops[t->active->cursor_col] = true;
+            }
+            break;
         case 'M': /* RI */
             t->last_printed_cp = 0;
             do_reverse_index(t);
@@ -347,6 +500,9 @@ static void on_esc_dispatch(void *user,
                 t->charset_g1 = CHARSET_ASCII;
             else if (final_byte == '0')
                 t->charset_g1 = CHARSET_DEC_SPEC;
+        } else if (im == '#' && final_byte == '8') {
+            /* DECALN: screen alignment pattern */
+            screen_alignment_test(t);
         }
     }
 }
@@ -439,20 +595,47 @@ static void handle_sgr(Terminal *t, const TerminalCsi *csi)
         case 1:
             t->attrs |= TERM_ATTR_BOLD;
             break;
+        case 2:
+            t->attrs |= TERM_ATTR_DIM;
+            break;
+        case 3:
+            t->attrs |= TERM_ATTR_ITALIC;
+            break;
         case 4:
             t->attrs |= TERM_ATTR_UNDERLINE;
+            break;
+        case 5:
+            t->attrs |= TERM_ATTR_BLINK;
             break;
         case 7:
             t->attrs |= TERM_ATTR_INVERSE;
             break;
+        case 8:
+            t->attrs |= TERM_ATTR_HIDDEN;
+            break;
+        case 9:
+            t->attrs |= TERM_ATTR_STRIKETHROUGH;
+            break;
         case 22:
-            t->attrs &= (uint16_t)~TERM_ATTR_BOLD;
+            t->attrs &= (uint16_t)~(TERM_ATTR_BOLD | TERM_ATTR_DIM);
+            break;
+        case 23:
+            t->attrs &= (uint16_t)~TERM_ATTR_ITALIC;
             break;
         case 24:
             t->attrs &= (uint16_t)~TERM_ATTR_UNDERLINE;
             break;
+        case 25:
+            t->attrs &= (uint16_t)~TERM_ATTR_BLINK;
+            break;
         case 27:
             t->attrs &= (uint16_t)~TERM_ATTR_INVERSE;
+            break;
+        case 28:
+            t->attrs &= (uint16_t)~TERM_ATTR_HIDDEN;
+            break;
+        case 29:
+            t->attrs &= (uint16_t)~TERM_ATTR_STRIKETHROUGH;
             break;
         case 38:
             handle_sgr_extended(csi, &i, &t->fg);
@@ -533,9 +716,39 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
             case 7: /* DECAWM */
                 t->auto_wrap = enable;
                 break;
+            case 9: /* X10 mouse */
+                if (enable)
+                    t->mouse_mode = TERM_MOUSE_X10;
+                else if (t->mouse_mode == TERM_MOUSE_X10)
+                    t->mouse_mode = TERM_MOUSE_NONE;
+                break;
             case 25: /* DECTCEM */
                 t->cursor_visible = enable;
                 t->generation++;
+                break;
+            case 1000: /* Normal mouse tracking */
+                if (enable)
+                    t->mouse_mode = TERM_MOUSE_NORMAL;
+                else if (t->mouse_mode == TERM_MOUSE_NORMAL)
+                    t->mouse_mode = TERM_MOUSE_NONE;
+                break;
+            case 1002: /* Button-event mouse tracking */
+                if (enable)
+                    t->mouse_mode = TERM_MOUSE_BUTTON;
+                else if (t->mouse_mode == TERM_MOUSE_BUTTON)
+                    t->mouse_mode = TERM_MOUSE_NONE;
+                break;
+            case 1003: /* Any-event mouse tracking */
+                if (enable)
+                    t->mouse_mode = TERM_MOUSE_ANY;
+                else if (t->mouse_mode == TERM_MOUSE_ANY)
+                    t->mouse_mode = TERM_MOUSE_NONE;
+                break;
+            case 1004: /* Focus in/out events */
+                t->focus_events = enable;
+                break;
+            case 1006: /* SGR extended mouse encoding */
+                t->mouse_sgr = enable;
                 break;
             case 1049: /* Alt screen with save/restore cursor */
                 if (enable)
@@ -545,6 +758,13 @@ static void handle_mode(Terminal *t, const TerminalCsi *csi, bool enable)
                 break;
             case 2004: /* Bracketed paste */
                 t->bracketed_paste = enable;
+                break;
+            case 2026: /* Synchronized output (BSU/ESU) */
+                if (t->sync_output != enable) {
+                    t->sync_output = enable;
+                    if (!enable)
+                        t->generation++;
+                }
                 break;
             default:
                 break;
@@ -561,7 +781,33 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
     Terminal *t = user;
     ScreenBuffer *sb = t->active;
 
-    /* Ignore sequences with intermediates for v0.1 safety. */
+    /* Handle supported single-intermediate CSI sequences. */
+    if (csi->intermediate_count == 1 && csi->private_marker == 0) {
+        if (csi->intermediates[0] == ' ' && csi->final_byte == 'q') {
+            /* DECSCUSR: CSI Ps SP q */
+            int ps = csi_param_default(csi, 0, 0, false);
+            TermCursorStyle style = t->cursor_style;
+            switch (ps) {
+            case 0:
+            case 1: style = TERM_CURSOR_BLOCK_BLINK; break;
+            case 2: style = TERM_CURSOR_BLOCK; break;
+            case 3: style = TERM_CURSOR_UNDERLINE_BLINK; break;
+            case 4: style = TERM_CURSOR_UNDERLINE; break;
+            case 5: style = TERM_CURSOR_BAR_BLINK; break;
+            case 6: style = TERM_CURSOR_BAR; break;
+            default: break;
+            }
+            if (t->cursor_style != style) {
+                t->cursor_style = style;
+                t->generation++;
+            }
+        } else if (csi->intermediates[0] == '!' && csi->final_byte == 'p') {
+            /* DECSTR: CSI ! p */
+            soft_reset(t);
+        }
+        return;
+    }
+
     if (csi->intermediate_count != 0)
         return;
 
@@ -570,6 +816,24 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         if (csi->private_marker == '?' &&
             (csi->final_byte == 'h' || csi->final_byte == 'l')) {
             handle_mode(t, csi, csi->final_byte == 'h');
+        } else if (csi->private_marker == '>') {
+            if (csi->final_byte == 'c') {
+                /* Secondary DA */
+                if (csi->param_count == 0 ||
+                    !csi->params[0].present ||
+                    csi->params[0].value == 0) {
+                    static const char da2[] = "\x1b[>0;10;1c";
+                    send_reply(t, da2, sizeof(da2) - 1);
+                }
+            } else if (csi->final_byte == 'q') {
+                /* XTVERSION */
+                if (csi->param_count == 0 ||
+                    !csi->params[0].present ||
+                    csi->params[0].value == 0) {
+                    static const char xtv[] = "\x1bP>|terminal 0.3.0\x1b\\";
+                    send_reply(t, xtv, sizeof(xtv) - 1);
+                }
+            }
         }
         return;
     }
@@ -596,6 +860,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         }
         break;
     case 'B': /* CUD */
+    case 'e': /* VPR */
         {
             int n = csi_param_default(csi, 0, 1, true);
             int max_row = (sb->cursor_row <= sb->scroll_bottom)
@@ -609,6 +874,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         }
         break;
     case 'C': /* CUF */
+    case 'a': /* HPR */
         {
             int n = csi_param_default(csi, 0, 1, true);
             sb->cursor_col += n;
@@ -658,6 +924,7 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
         }
         break;
     case 'G': /* CHA */
+    case '`': /* HPA */
         {
             int col = csi_param_default(csi, 0, 1, true) - 1;
             if (col < 0) col = 0;
@@ -666,6 +933,24 @@ static void on_csi_dispatch(void *user, const TerminalCsi *csi)
             sb->pending_wrap = false;
             sb->has_base_cell = false;
             t->generation++;
+        }
+        break;
+    case 'I': /* CHT */
+        tab_forward(t, csi_param_default(csi, 0, 1, true));
+        break;
+    case 'Z': /* CBT */
+        tab_backward(t, csi_param_default(csi, 0, 1, true));
+        break;
+    case 'g': /* TBC */
+        {
+            int mode = csi_param_default(csi, 0, 0, false);
+            if (mode == 0) {
+                if (t->tab_stops && sb->cursor_col >= 0 && sb->cursor_col < t->tab_stop_cols)
+                    t->tab_stops[sb->cursor_col] = false;
+            } else if (mode == 3) {
+                if (t->tab_stops && t->tab_stop_cols > 0)
+                    memset(t->tab_stops, 0, (size_t)t->tab_stop_cols * sizeof(bool));
+            }
         }
         break;
     case 'H': /* CUP */
@@ -925,7 +1210,9 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->config.scrollback_lines = sb_lines;
 
     if (!screen_init(&t->primary, config->columns, config->rows, sb_lines) ||
-        !screen_init(&t->alt, config->columns, config->rows, 0)) {
+        !screen_init(&t->alt, config->columns, config->rows, 0) ||
+        !resize_tab_stops(t, config->columns)) {
+        free(t->tab_stops);
         screen_destroy(&t->primary);
         screen_destroy(&t->alt);
         free(t);
@@ -939,6 +1226,11 @@ Terminal *terminal_create(const TerminalConfig *config)
     t->attrs = 0;
     t->auto_wrap = true;
     t->cursor_visible = true;
+    t->cursor_style = TERM_CURSOR_BLOCK;
+    t->mouse_mode = TERM_MOUSE_NONE;
+    t->mouse_sgr = false;
+    t->focus_events = false;
+    t->sync_output = false;
     t->generation = 1;
 
     TerminalParserCallbacks cbs = {
@@ -969,15 +1261,24 @@ bool terminal_resize(Terminal *t, int columns, int rows)
     if (!t || columns < 1 || rows < 1)
         return false;
 
-    if (!screen_resize(&t->primary, columns, rows))
+    bool *new_tabs = alloc_resized_tab_stops(t, columns);
+    if (!new_tabs)
         return false;
+    if (!screen_resize_reflow(&t->primary, columns, rows)) {
+        free(new_tabs);
+        return false;
+    }
     if (!screen_resize(&t->alt, columns, rows)) {
         /* Best-effort sync back if alt resize fails */
-        (void)screen_resize(&t->primary, t->alt.cols, t->alt.rows);
+        free(new_tabs);
+        (void)screen_resize_reflow(&t->primary, t->alt.cols, t->alt.rows);
         sync_view(t);
         return false;
     }
 
+    free(t->tab_stops);
+    t->tab_stops = new_tabs;
+    t->tab_stop_cols = columns;
     t->generation++;
     sync_view(t);
     return true;
@@ -994,6 +1295,7 @@ void terminal_destroy(Terminal *t)
 {
     if (!t)
         return;
+    free(t->tab_stops);
     screen_destroy(&t->primary);
     screen_destroy(&t->alt);
     free(t);
@@ -1041,6 +1343,31 @@ bool terminal_bracketed_paste(const Terminal *t)
 bool terminal_alt_screen(const Terminal *t)
 {
     return t ? t->alt_active : false;
+}
+
+bool terminal_sync_output(const Terminal *t)
+{
+    return t ? t->sync_output : false;
+}
+
+TermMouseMode terminal_mouse_mode(const Terminal *t)
+{
+    return t ? t->mouse_mode : TERM_MOUSE_NONE;
+}
+
+bool terminal_mouse_sgr(const Terminal *t)
+{
+    return t ? t->mouse_sgr : false;
+}
+
+bool terminal_focus_events(const Terminal *t)
+{
+    return t ? t->focus_events : false;
+}
+
+TermCursorStyle terminal_cursor_style(const Terminal *t)
+{
+    return t ? t->cursor_style : TERM_CURSOR_BLOCK;
 }
 
 int terminal_scrollback_count(const Terminal *t)

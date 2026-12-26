@@ -625,6 +625,96 @@ static void test_osc_edge_cases_and_null_callbacks(void)
     log_free(&log);
 }
 
+static void test_v02_sequences(void)
+{
+    EventLog log;
+
+    /* DECSCUSR, DECSTR, DECALN, HTS, TBC, CHT, CBT, HPA, HPR, VPR, DA2, XTVERSION */
+    const uint8_t seq1[] =
+        "\x1b[5 q"
+        "\x1b[!p"
+        "\x1b#8"
+        "\x1bH"
+        "\x1b[3g"
+        "\x1b[2I"
+        "\x1b[3Z"
+        "\x1b[10`"
+        "\x1b[4a"
+        "\x1b[2e"
+        "\x1b[>c"
+        "\x1b[>0q";
+    run_split_checks(seq1, sizeof(seq1) - 1u, &log);
+    CHECK(log.count == 12u);
+
+    /* DECSCUSR */
+    CHECK(log.items[0].kind == EV_CSI &&
+          log.items[0].csi.intermediate_count == 1u &&
+          log.items[0].csi.intermediates[0] == ' ' &&
+          log.items[0].csi.final_byte == 'q' &&
+          log.items[0].csi.params[0].value == 5u);
+    /* DECSTR */
+    CHECK(log.items[1].kind == EV_CSI &&
+          log.items[1].csi.intermediate_count == 1u &&
+          log.items[1].csi.intermediates[0] == '!' &&
+          log.items[1].csi.final_byte == 'p');
+    /* DECALN */
+    CHECK(log.items[2].kind == EV_ESC &&
+          log.items[2].intermediate_count == 1u &&
+          log.items[2].intermediates[0] == '#' &&
+          log.items[2].byte == '8');
+    /* HTS */
+    CHECK(log.items[3].kind == EV_ESC &&
+          log.items[3].intermediate_count == 0u &&
+          log.items[3].byte == 'H');
+    /* TBC */
+    CHECK(log.items[4].kind == EV_CSI &&
+          log.items[4].csi.final_byte == 'g' &&
+          log.items[4].csi.params[0].value == 3u);
+    /* CHT / CBT */
+    CHECK(log.items[5].kind == EV_CSI &&
+          log.items[5].csi.final_byte == 'I' &&
+          log.items[5].csi.params[0].value == 2u);
+    CHECK(log.items[6].kind == EV_CSI &&
+          log.items[6].csi.final_byte == 'Z' &&
+          log.items[6].csi.params[0].value == 3u);
+    /* HPA / HPR / VPR */
+    CHECK(log.items[7].kind == EV_CSI &&
+          log.items[7].csi.final_byte == '`' &&
+          log.items[7].csi.params[0].value == 10u);
+    CHECK(log.items[8].kind == EV_CSI &&
+          log.items[8].csi.final_byte == 'a' &&
+          log.items[8].csi.params[0].value == 4u);
+    CHECK(log.items[9].kind == EV_CSI &&
+          log.items[9].csi.final_byte == 'e' &&
+          log.items[9].csi.params[0].value == 2u);
+    /* DA2 / XTVERSION */
+    CHECK(log.items[10].kind == EV_CSI &&
+          log.items[10].csi.private_marker == '>' &&
+          log.items[10].csi.final_byte == 'c');
+    CHECK(log.items[11].kind == EV_CSI &&
+          log.items[11].csi.private_marker == '>' &&
+          log.items[11].csi.final_byte == 'q' &&
+          log.items[11].csi.params[0].value == 0u);
+    log_free(&log);
+
+    /* Mouse, focus, sync-output modes & SGR extras */
+    const uint8_t seq2[] =
+        "\x1b[?9;1000;1002;1003;1006;1004;2026h"
+        "\x1b[2;3;5;8;9;22;23;25;28;29m"
+        "\x1b[?2026l";
+    run_split_checks(seq2, sizeof(seq2) - 1u, &log);
+    CHECK(log.count == 3u);
+    CHECK(log.items[0].csi.private_marker == '?' &&
+          log.items[0].csi.param_count == 7u &&
+          log.items[0].csi.final_byte == 'h');
+    CHECK(log.items[1].csi.param_count == 10u &&
+          log.items[1].csi.final_byte == 'm');
+    CHECK(log.items[2].csi.private_marker == '?' &&
+          log.items[2].csi.params[0].value == 2026u &&
+          log.items[2].csi.final_byte == 'l');
+    log_free(&log);
+}
+
 int main(void)
 {
     test_ascii_hot_path_and_utf8_ground();
@@ -634,6 +724,7 @@ int main(void)
     test_can_sub_exact_events();
     test_oversized_strings_and_bel_rules();
     test_osc_edge_cases_and_null_callbacks();
+    test_v02_sequences();
     printf("test_parser: all tests passed\n");
     return 0;
 }

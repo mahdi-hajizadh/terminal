@@ -10,8 +10,8 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
 
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (!SDL_CreateWindowAndRenderer(title ? title : "terminal",
-                                    init_w > 0 ? init_w : 800,
-                                    init_h > 0 ? init_h : 520,
+                                    init_w > 0 ? init_w : 900,
+                                    init_h > 0 ? init_h : 560,
                                     flags,
                                     &win->window,
                                     &win->renderer)) {
@@ -24,6 +24,7 @@ bool window_create(TermWindow *win, const char *title, int init_w, int init_h)
 
     window_update_metrics(win);
     win->active = true;
+    win->focused = true;
     return true;
 }
 
@@ -58,16 +59,38 @@ void window_update_metrics(TermWindow *win)
     win->display_scale = scale;
 }
 
-void window_compute_grid(const TermWindow *win, const TermFont *font, int *out_cols, int *out_rows)
+void window_log_to_px(const TermWindow *win,
+                      float log_x,
+                      float log_y,
+                      float *out_px_x,
+                      float *out_px_y)
 {
-    int pad_x = (int)lroundf((float)TERM_PADDING_X * win->display_scale);
-    int pad_y = (int)lroundf((float)TERM_PADDING_Y * win->display_scale);
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    if (win) {
+        scale_x = (win->log_w > 0) ? ((float)win->px_w / (float)win->log_w) : win->display_scale;
+        scale_y = (win->log_h > 0) ? ((float)win->px_h / (float)win->log_h) : win->display_scale;
+    }
+    if (out_px_x) {
+        *out_px_x = log_x * scale_x;
+    }
+    if (out_px_y) {
+        *out_px_y = log_y * scale_y;
+    }
+}
 
-    int usable_w = win->px_w - 2 * pad_x;
-    int usable_h = win->px_h - 2 * pad_y;
+void window_compute_grid_in_rect(SDL_Rect px_rect,
+                                 const TermFont *font,
+                                 int pad_x_px,
+                                 int pad_y_px,
+                                 int *out_cols,
+                                 int *out_rows)
+{
+    int usable_w = px_rect.w - 2 * pad_x_px;
+    int usable_h = px_rect.h - 2 * pad_y_px;
 
-    int cols = (font->cell_w > 0) ? (usable_w / font->cell_w) : 80;
-    int rows = (font->cell_h > 0) ? (usable_h / font->cell_h) : 24;
+    int cols = (font && font->cell_w > 0) ? (usable_w / font->cell_w) : 80;
+    int rows = (font && font->cell_h > 0) ? (usable_h / font->cell_h) : 24;
 
     if (cols < 2) {
         cols = 2;
@@ -83,23 +106,22 @@ void window_compute_grid(const TermWindow *win, const TermFont *font, int *out_c
     }
 }
 
-void window_pixel_to_cell(const TermWindow *win,
-                          const TermFont *font,
-                          int cols,
-                          int rows,
-                          float mouse_log_x,
-                          float mouse_log_y,
-                          int *out_row,
-                          int *out_col)
+void window_pixel_to_cell_in_rect(SDL_Rect px_rect,
+                                  const TermFont *font,
+                                  int pad_x_px,
+                                  int pad_y_px,
+                                  int cols,
+                                  int rows,
+                                  float px_x,
+                                  float px_y,
+                                  int *out_row,
+                                  int *out_col)
 {
-    float scale_x = (win->log_w > 0) ? ((float)win->px_w / (float)win->log_w) : win->display_scale;
-    float scale_y = (win->log_h > 0) ? ((float)win->px_h / (float)win->log_h) : win->display_scale;
+    float lx = px_x - (float)(px_rect.x + pad_x_px);
+    float ly = px_y - (float)(px_rect.y + pad_y_px);
 
-    float px = mouse_log_x * scale_x - (float)TERM_PADDING_X * win->display_scale;
-    float py = mouse_log_y * scale_y - (float)TERM_PADDING_Y * win->display_scale;
-
-    int col = (font->cell_w > 0) ? (int)(px / (float)font->cell_w) : 0;
-    int row = (font->cell_h > 0) ? (int)(py / (float)font->cell_h) : 0;
+    int col = (font && font->cell_w > 0) ? (int)floorf(lx / (float)font->cell_w) : 0;
+    int row = (font && font->cell_h > 0) ? (int)floorf(ly / (float)font->cell_h) : 0;
 
     if (col < 0) {
         col = 0;

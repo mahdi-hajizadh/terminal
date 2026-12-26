@@ -54,6 +54,7 @@ int terminal_char_width(uint32_t codepoint);
 bool screen_init(ScreenBuffer *sb, int cols, int rows, int scrollback_cap);
 void screen_destroy(ScreenBuffer *sb);
 bool screen_resize(ScreenBuffer *sb, int new_cols, int new_rows);
+bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows);
 void screen_clear_dirty(ScreenBuffer *sb);
 void screen_mark_all_dirty(ScreenBuffer *sb);
 

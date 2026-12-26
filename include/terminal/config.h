@@ -1,0 +1,96 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Defaults and clamp bounds */
+#define TERM_CFG_DEFAULT_FONT_SIZE 15.0f
+#define TERM_CFG_MIN_FONT_SIZE 6.0f
+#define TERM_CFG_MAX_FONT_SIZE 72.0f
+
+#define TERM_CFG_DEFAULT_SCROLLBACK 10000
+#define TERM_CFG_MIN_SCROLLBACK 0
+#define TERM_CFG_MAX_SCROLLBACK 100000
+
+#define TERM_CFG_DEFAULT_PADDING_X 8
+#define TERM_CFG_DEFAULT_PADDING_Y 6
+#define TERM_CFG_MIN_PADDING 0
+#define TERM_CFG_MAX_PADDING 64
+
+#define TERM_CFG_CURSOR_BLOCK 0
+#define TERM_CFG_CURSOR_UNDERLINE 1
+#define TERM_CFG_CURSOR_BAR 2
+
+#define TERM_CFG_DEFAULT_THEME "charcoal"
+
+/* Unpack 0x00RRGGBB color components */
+#define TERM_CFG_COLOR_R(rgb) ((uint8_t)(((rgb) >> 16) & 0xFFu))
+#define TERM_CFG_COLOR_G(rgb) ((uint8_t)(((rgb) >> 8) & 0xFFu))
+#define TERM_CFG_COLOR_B(rgb) ((uint8_t)((rgb) & 0xFFu))
+
+typedef struct {
+    char font_path[512];          /* Optional override; empty = auto-discover monospace */
+    float font_size;              /* Default 15.0f, clamped [6.0f, 72.0f] */
+    int scrollback_lines;         /* Default 10000, clamped [0, 100000] */
+    int padding_x;                /* Default 8, clamped [0, 64] */
+    int padding_y;                /* Default 6, clamped [0, 64] */
+    int cursor_style;             /* Default 0 (0=block, 1=underline, 2=bar) */
+    bool cursor_blink;            /* Default false */
+    bool bidi_enabled;            /* Default true */
+    bool confirm_multiline_paste; /* Default true */
+    char shell[256];              /* Optional override; empty = /bin/bash */
+    char theme[64];               /* Default "charcoal"; built-in presets below */
+
+    /* Packed 0x00RRGGBB colors populated by theme and overridable per key */
+    uint32_t bg;
+    uint32_t fg;
+    uint32_t cursor;
+    uint32_t selection;
+    uint32_t accent;
+    uint32_t tab_bg;
+    uint32_t tab_active_bg;
+    uint32_t pane_border;
+    uint32_t pane_active_border;
+    uint32_t palette[16];
+} TerminalAppConfig;
+
+/* Initialize cfg with all defaults and the built-in "charcoal" theme. */
+void config_init_defaults(TerminalAppConfig *cfg);
+
+/* Apply a named built-in theme preset ("charcoal", "dracula", "gruvbox",
+ * "tokyo-night", "light"). Returns true if the theme was recognized and
+ * applied; returns false (leaving cfg unchanged) if unknown or invalid. */
+bool config_apply_theme(TerminalAppConfig *cfg, const char *theme_name);
+
+/* Pure, testable INI parser over an in-memory NUL-terminated string.
+ * Supports '#' and ';' comments, [sections], whitespace trimming, booleans
+ * (true/false/yes/no/1/0), hex colors (#RRGGBB), theme presets (with
+ * subsequent color keys overriding the selected theme), safe numeric clamping,
+ * and ignoring unknown keys/malformed lines without crashing.
+ * Returns true on success (false only if cfg or text is NULL). */
+bool config_parse_string(TerminalAppConfig *cfg, const char *text);
+
+/* Parse config file at path into cfg. Does not call config_init_defaults,
+ * allowing callers to layer overrides onto an existing config or defaults.
+ * Returns false if cfg/path is NULL, the file cannot be opened/read, or
+ * parsing fails. */
+bool config_load_file(TerminalAppConfig *cfg, const char *path);
+
+/* Initialize defaults and load from $XDG_CONFIG_HOME/terminal/config.ini
+ * (if $XDG_CONFIG_HOME is set and non-empty) or $HOME/.config/terminal/config.ini.
+ * If out_path != NULL and out_path_cap > 0, writes the resolved path there.
+ * A missing config file is NOT an error: returns true with defaults applied. */
+bool config_load_default(TerminalAppConfig *cfg, char *out_path, size_t out_path_cap);
+
+/* Write a well-commented example config.ini file at path.
+ * Returns true on success, false on invalid arguments or I/O error. */
+bool config_write_example(const char *path);
+
+#ifdef __cplusplus
+}
+#endif

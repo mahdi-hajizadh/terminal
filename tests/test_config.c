@@ -1,0 +1,426 @@
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "terminal/config.h"
+
+#define CHECK(expr) do {                                                \
+    if (!(expr)) {                                                      \
+        fprintf(stderr, "CHECK failed at %s:%d: %s\n",                  \
+                __FILE__, __LINE__, #expr);                             \
+        exit(1);                                                        \
+    }                                                                   \
+} while (0)
+
+static bool float_near(float a, float b)
+{
+    return fabsf(a - b) < 1e-4f;
+}
+
+static void assert_theme_distinct_and_populated(const TerminalAppConfig *cfg,
+                                                const char *expected_name)
+{
+    CHECK(strcmp(cfg->theme, expected_name) == 0);
+    /* Every theme must have distinct bg vs fg and pane border contrast */
+    CHECK(cfg->bg != cfg->fg);
+    CHECK(cfg->bg != cfg->accent);
+    CHECK(cfg->palette[0] != cfg->palette[1]);
+    CHECK(cfg->palette[0] != cfg->palette[7]);
+    /* Packed 0x00RRGGBB: top byte must always be 0 */
+    CHECK((cfg->bg & 0xFF000000u) == 0u);
+    CHECK((cfg->fg & 0xFF000000u) == 0u);
+    CHECK((cfg->cursor & 0xFF000000u) == 0u);
+    CHECK((cfg->selection & 0xFF000000u) == 0u);
+    CHECK((cfg->accent & 0xFF000000u) == 0u);
+    CHECK((cfg->tab_bg & 0xFF000000u) == 0u);
+    CHECK((cfg->tab_active_bg & 0xFF000000u) == 0u);
+    CHECK((cfg->pane_border & 0xFF000000u) == 0u);
+    CHECK((cfg->pane_active_border & 0xFF000000u) == 0u);
+    for (int i = 0; i < 16; i++) {
+        CHECK((cfg->palette[i] & 0xFF000000u) == 0u);
+    }
+}
+
+static void test_defaults(void)
+{
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    CHECK(cfg.font_path[0] == '\0');
+    CHECK(float_near(cfg.font_size, 15.0f));
+    CHECK(cfg.scrollback_lines == 10000);
+    CHECK(cfg.padding_x == 8);
+    CHECK(cfg.padding_y == 6);
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BLOCK);
+    CHECK(cfg.cursor_blink == false);
+    CHECK(cfg.bidi_enabled == true);
+    CHECK(cfg.confirm_multiline_paste == true);
+    CHECK(cfg.shell[0] == '\0');
+    CHECK(strcmp(cfg.theme, "charcoal") == 0);
+    CHECK(cfg.bg == 0x181A1Fu);
+    CHECK(cfg.fg == 0xD8DEE9u);
+    CHECK(TERM_CFG_COLOR_R(cfg.bg) == 0x18u);
+    CHECK(TERM_CFG_COLOR_G(cfg.bg) == 0x1Au);
+    CHECK(TERM_CFG_COLOR_B(cfg.bg) == 0x1Fu);
+    assert_theme_distinct_and_populated(&cfg, "charcoal");
+}
+
+static void test_themes(void)
+{
+    const char *names[] = { "charcoal", "dracula", "gruvbox", "tokyo-night", "light" };
+    uint32_t bgs[5];
+
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    for (size_t i = 0; i < 5; i++) {
+        CHECK(config_apply_theme(&cfg, names[i]));
+        assert_theme_distinct_and_populated(&cfg, names[i]);
+        bgs[i] = cfg.bg;
+    }
+
+    /* Check specific preset identity and case-insensitive matching */
+    CHECK(config_apply_theme(&cfg, "DRACULA"));
+    CHECK(strcmp(cfg.theme, "dracula") == 0);
+    CHECK(cfg.bg == 0x282A36u);
+    CHECK(cfg.fg == 0xF8F8F2u);
+
+    CHECK(config_apply_theme(&cfg, "Tokyo-Night"));
+    CHECK(strcmp(cfg.theme, "tokyo-night") == 0);
+    CHECK(cfg.bg == 0x1A1B26u);
+
+    CHECK(config_apply_theme(&cfg, "LIGHT"));
+    CHECK(strcmp(cfg.theme, "light") == 0);
+    CHECK(TERM_CFG_COLOR_R(cfg.bg) > 0xE0u);
+    CHECK(TERM_CFG_COLOR_R(cfg.fg) < 0x50u);
+
+    /* Ensure all 5 themes differ in bg from charcoal (except charcoal itself) */
+    for (size_t i = 1; i < 5; i++) {
+        CHECK(bgs[i] != bgs[0]);
+    }
+
+    /* Unknown/invalid themes fail and leave cfg unchanged */
+    TerminalAppConfig before = cfg;
+    CHECK(!config_apply_theme(&cfg, "nonexistent-theme"));
+    CHECK(!config_apply_theme(&cfg, ""));
+    CHECK(!config_apply_theme(&cfg, NULL));
+    CHECK(!config_apply_theme(NULL, "dracula"));
+    CHECK(memcmp(&before, &cfg, sizeof(cfg)) == 0);
+}
+
+static void test_theme_and_hex_overrides(void)
+{
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    const char *ini =
+        "[colors]\n"
+        "theme = gruvbox\n"
+        "background = #102030 # dark override\n"
+        "foreground = #AABBCC ; light override\n"
+        "cursor = #010203\n"
+        "selection = #112233\n"
+        "accent = #445566\n"
+        "tab_bg = #0A0B0C\n"
+        "tab_active_bg = #1A1B1C\n"
+        "pane_border = #2A2B2C\n"
+        "pane_active_border = #3A3B3C\n"
+        "color0 = #000001\n"
+        "color1 = #ff0000\n"
+        "color7 = #777777\n"
+        "color15 = #fFfFeE\n"
+        /* Invalid overrides must be ignored without clobbering */
+        "color2 = #123\n"
+        "color3 = #GGGGGG\n"
+        "color4 = 112233\n"
+        "color5 = #11223344\n"
+        "color16 = #123456\n"
+        "color-1 = #123456\n"
+        "background = notacolor\n";
+
+    CHECK(config_parse_string(&cfg, ini));
+    CHECK(strcmp(cfg.theme, "gruvbox") == 0);
+    CHECK(cfg.bg == 0x102030u);
+    CHECK(cfg.fg == 0xAABBCCu);
+    CHECK(cfg.cursor == 0x010203u);
+    CHECK(cfg.selection == 0x112233u);
+    CHECK(cfg.accent == 0x445566u);
+    CHECK(cfg.tab_bg == 0x0A0B0Cu);
+    CHECK(cfg.tab_active_bg == 0x1A1B1Cu);
+    CHECK(cfg.pane_border == 0x2A2B2Cu);
+    CHECK(cfg.pane_active_border == 0x3A3B3Cu);
+    CHECK(cfg.palette[0] == 0x000001u);
+    CHECK(cfg.palette[1] == 0xFF0000u);
+    CHECK(cfg.palette[7] == 0x777777u);
+    CHECK(cfg.palette[15] == 0xFFFFEEu);
+    /* Gruvbox color2..5 preserved because invalid values were ignored */
+    CHECK(cfg.palette[2] == 0x98971Au);
+    CHECK(cfg.palette[3] == 0xD79921u);
+    CHECK(cfg.palette[4] == 0x458588u);
+    CHECK(cfg.palette[5] == 0xB16286u);
+
+    /* Short aliases bg/fg work too */
+    CHECK(config_parse_string(&cfg, "bg = #010101\nfg = #fefefe\n"));
+    CHECK(cfg.bg == 0x010101u);
+    CHECK(cfg.fg == 0xFEFEFEu);
+}
+
+static void test_booleans_strings_and_clamping(void)
+{
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    /* Booleans: true/false/yes/no/1/0, case-insensitive */
+    CHECK(config_parse_string(&cfg,
+        "cursor_blink = YES\n"
+        "bidi_enabled = No\n"
+        "confirm_multiline_paste = 0\n"));
+    CHECK(cfg.cursor_blink == true);
+    CHECK(cfg.bidi_enabled == false);
+    CHECK(cfg.confirm_multiline_paste == false);
+
+    CHECK(config_parse_string(&cfg,
+        "cursor_blink = 0\n"
+        "bidi_enabled = 1\n"
+        "confirm_multiline_paste = True\n"
+        "cursor_blink = maybe\n")); /* invalid ignored */
+    CHECK(cfg.cursor_blink == false);
+    CHECK(cfg.bidi_enabled == true);
+    CHECK(cfg.confirm_multiline_paste == true);
+
+    /* Strings with quotes and inline comments */
+    CHECK(config_parse_string(&cfg,
+        "font_path = \"/usr/share/fonts/My Font #1.ttf\" # custom\n"
+        "shell = '/bin/zsh'\n"));
+    CHECK(strcmp(cfg.font_path, "/usr/share/fonts/My Font #1.ttf") == 0);
+    CHECK(strcmp(cfg.shell, "/bin/zsh") == 0);
+
+    /* Cursor styles (numeric + named + clamped) */
+    CHECK(config_parse_string(&cfg, "cursor_style = underline\n"));
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_UNDERLINE);
+    CHECK(config_parse_string(&cfg, "cursor_style = BAR\n"));
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BAR);
+    CHECK(config_parse_string(&cfg, "cursor_style = block\n"));
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BLOCK);
+    CHECK(config_parse_string(&cfg, "cursor_style = 9\n"));
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BAR);
+    CHECK(config_parse_string(&cfg, "cursor_style = -3\n"));
+    CHECK(cfg.cursor_style == TERM_CFG_CURSOR_BLOCK);
+
+    /* Lower clamping */
+    CHECK(config_parse_string(&cfg,
+        "font_size = 2.0\n"
+        "scrollback_lines = -50\n"
+        "padding_x = -10\n"
+        "padding_y = -1\n"));
+    CHECK(float_near(cfg.font_size, 6.0f));
+    CHECK(cfg.scrollback_lines == 0);
+    CHECK(cfg.padding_x == 0);
+    CHECK(cfg.padding_y == 0);
+
+    /* Upper clamping */
+    CHECK(config_parse_string(&cfg,
+        "font_size = 200.5\n"
+        "scrollback_lines = 500000\n"
+        "padding_x = 128\n"
+        "padding_y = 999\n"));
+    CHECK(float_near(cfg.font_size, 72.0f));
+    CHECK(cfg.scrollback_lines == 100000);
+    CHECK(cfg.padding_x == 64);
+    CHECK(cfg.padding_y == 64);
+
+    /* ERANGE overflow clamping */
+    CHECK(config_parse_string(&cfg,
+        "font_size = 1e309\n"
+        "scrollback_lines = 99999999999999999999999999\n"));
+    CHECK(float_near(cfg.font_size, 72.0f));
+    CHECK(cfg.scrollback_lines == 100000);
+
+    CHECK(config_parse_string(&cfg,
+        "font_size = -1e309\n"
+        "scrollback_lines = -99999999999999999999999999\n"));
+    CHECK(float_near(cfg.font_size, 6.0f));
+    CHECK(cfg.scrollback_lines == 0);
+
+    /* Non-finite and invalid numeric values must be ignored */
+    CHECK(config_parse_string(&cfg, "font_size = 18.5\nscrollback_lines = 4200\n"));
+    CHECK(config_parse_string(&cfg,
+        "font_size = nan\n"
+        "font_size = inf\n"
+        "font_size = 14px\n"
+        "font_size = abc\n"
+        "scrollback_lines = abc\n"
+        "padding_x = 12.5\n"));
+    CHECK(float_near(cfg.font_size, 18.5f));
+    CHECK(cfg.scrollback_lines == 4200);
+    CHECK(cfg.padding_x == 64);
+}
+
+static void test_comments_whitespace_and_malformed(void)
+{
+    TerminalAppConfig cfg;
+    config_init_defaults(&cfg);
+
+    const char *ini =
+        "   # hash comment\r\n"
+        "\t; semicolon comment\r\n"
+        "\r\n"
+        "  [  appearance  ]  \r\n"
+        "  [unclosed section\r\n"
+        "malformed line with no equals\r\n"
+        "   = empty_key\r\n"
+        "unknown_key_123 = whatever\r\n"
+        "   font_size   =   21.25   \r\n"
+        "padding_x\t=\t12"; /* no trailing newline */
+
+    CHECK(config_parse_string(&cfg, ini));
+    CHECK(float_near(cfg.font_size, 21.25f));
+    CHECK(cfg.padding_x == 12);
+
+    /* Very long unknown/comment line must not overflow or break subsequent lines */
+    size_t big_cap = 4096;
+    char *big = malloc(big_cap);
+    CHECK(big != NULL);
+    memset(big, 'x', 2500);
+    big[0] = '#';
+    strcpy(big + 2500, "\npadding_y = 22\n");
+    CHECK(config_parse_string(&cfg, big));
+    CHECK(cfg.padding_y == 22);
+    free(big);
+
+    /* NULL arguments */
+    config_init_defaults(NULL);
+    CHECK(!config_parse_string(NULL, "font_size = 12\n"));
+    CHECK(!config_parse_string(&cfg, NULL));
+    CHECK(!config_load_file(NULL, "/nonexistent"));
+    CHECK(!config_load_file(&cfg, NULL));
+    CHECK(!config_load_file(&cfg, ""));
+    CHECK(!config_load_default(NULL, NULL, 0));
+    CHECK(!config_write_example(NULL));
+    CHECK(!config_write_example(""));
+}
+
+static void test_file_and_xdg_resolution(void)
+{
+    char tmpl[] = "/tmp/term_cfg_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+
+    /* Save original env */
+    const char *orig_xdg = getenv("XDG_CONFIG_HOME");
+    const char *orig_home = getenv("HOME");
+    char saved_xdg[1024] = {0};
+    char saved_home[1024] = {0};
+    bool had_xdg = (orig_xdg != NULL);
+    bool had_home = (orig_home != NULL);
+    if (had_xdg) {
+        snprintf(saved_xdg, sizeof(saved_xdg), "%s", orig_xdg);
+    }
+    if (had_home) {
+        snprintf(saved_home, sizeof(saved_home), "%s", orig_home);
+    }
+
+    char example_path[1024];
+    snprintf(example_path, sizeof(example_path), "%s/example.ini", dir);
+    CHECK(config_write_example(example_path));
+
+    TerminalAppConfig cfg_ex, cfg_def;
+    config_init_defaults(&cfg_def);
+    config_init_defaults(&cfg_ex);
+    CHECK(config_load_file(&cfg_ex, example_path));
+    CHECK(memcmp(&cfg_ex, &cfg_def, sizeof(cfg_def)) == 0);
+
+    /* Missing file and directory path fail config_load_file */
+    char missing_path[1024];
+    snprintf(missing_path, sizeof(missing_path), "%s/does_not_exist.ini", dir);
+    CHECK(!config_load_file(&cfg_def, missing_path));
+    CHECK(!config_load_file(&cfg_def, dir));
+
+    /* XDG_CONFIG_HOME missing config -> returns true with defaults */
+    CHECK(setenv("XDG_CONFIG_HOME", dir, 1) == 0);
+    TerminalAppConfig cfg;
+    char resolved[1024];
+    CHECK(config_load_default(&cfg, resolved, sizeof(resolved)));
+    char expected[1024];
+    snprintf(expected, sizeof(expected), "%s/terminal/config.ini", dir);
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(memcmp(&cfg, &cfg_def, sizeof(cfg_def)) == 0);
+
+    /* Create $XDG_CONFIG_HOME/terminal/config.ini and reload */
+    char term_dir[1024];
+    snprintf(term_dir, sizeof(term_dir), "%s/terminal", dir);
+    CHECK(mkdir(term_dir, 0700) == 0);
+    FILE *fp = fopen(expected, "w");
+    CHECK(fp != NULL);
+    fputs("theme = dracula\nfont_size = 19.5\npadding_x = 14\n", fp);
+    CHECK(fclose(fp) == 0);
+
+    CHECK(config_load_default(&cfg, resolved, sizeof(resolved)));
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(strcmp(cfg.theme, "dracula") == 0);
+    CHECK(float_near(cfg.font_size, 19.5f));
+    CHECK(cfg.padding_x == 14);
+
+    /* Unset XDG_CONFIG_HOME -> falls back to $HOME/.config/terminal/config.ini */
+    CHECK(unsetenv("XDG_CONFIG_HOME") == 0);
+    CHECK(setenv("HOME", dir, 1) == 0);
+    char dot_config[1024];
+    snprintf(dot_config, sizeof(dot_config), "%s/.config", dir);
+    CHECK(mkdir(dot_config, 0700) == 0);
+    char home_term_dir[1024];
+    snprintf(home_term_dir, sizeof(home_term_dir), "%s/.config/terminal", dir);
+    CHECK(mkdir(home_term_dir, 0700) == 0);
+    char home_cfg_path[1024];
+    snprintf(home_cfg_path, sizeof(home_cfg_path), "%s/.config/terminal/config.ini", dir);
+    fp = fopen(home_cfg_path, "w");
+    CHECK(fp != NULL);
+    fputs("theme = tokyo-night\nscrollback_lines = 2500\n", fp);
+    CHECK(fclose(fp) == 0);
+
+    CHECK(config_load_default(&cfg, resolved, sizeof(resolved)));
+    CHECK(strcmp(resolved, home_cfg_path) == 0);
+    CHECK(strcmp(cfg.theme, "tokyo-night") == 0);
+    CHECK(cfg.scrollback_lines == 2500);
+
+    /* Neither XDG_CONFIG_HOME nor HOME set -> defaults, no error */
+    CHECK(unsetenv("HOME") == 0);
+    CHECK(config_load_default(&cfg, resolved, sizeof(resolved)));
+    CHECK(resolved[0] == '\0');
+    CHECK(strcmp(cfg.theme, "charcoal") == 0);
+
+    /* Restore env */
+    if (had_xdg) {
+        (void)setenv("XDG_CONFIG_HOME", saved_xdg, 1);
+    } else {
+        (void)unsetenv("XDG_CONFIG_HOME");
+    }
+    if (had_home) {
+        (void)setenv("HOME", saved_home, 1);
+    } else {
+        (void)unsetenv("HOME");
+    }
+
+    /* Clean up temp files */
+    (void)unlink(home_cfg_path);
+    (void)rmdir(home_term_dir);
+    (void)rmdir(dot_config);
+    (void)unlink(expected);
+    (void)rmdir(term_dir);
+    (void)unlink(example_path);
+    (void)rmdir(dir);
+}
+
+int main(void)
+{
+    test_defaults();
+    test_themes();
+    test_theme_and_hex_overrides();
+    test_booleans_strings_and_clamping();
+    test_comments_whitespace_and_malformed();
+    test_file_and_xdg_resolution();
+    printf("test_config: all tests passed\n");
+    return 0;
+}

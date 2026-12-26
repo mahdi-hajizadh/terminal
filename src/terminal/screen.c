@@ -253,6 +253,499 @@ bool screen_resize(ScreenBuffer *sb, int new_cols, int new_rows)
     return true;
 }
 
+typedef struct {
+    TerminalLine *items;
+    int count;
+    int cap;
+} ReflowOut;
+
+static void reflow_out_free(ReflowOut *out)
+{
+    if (!out)
+        return;
+    for (int i = 0; i < out->count; i++)
+        free(out->items[i].cells);
+    free(out->items);
+    out->items = NULL;
+    out->count = 0;
+    out->cap = 0;
+}
+
+static TerminalLine *reflow_out_push(ReflowOut *out, int cols)
+{
+    if (out->count == out->cap) {
+        int new_cap = out->cap ? out->cap * 2 : 64;
+        if (new_cap < out->count + 1)
+            return NULL;
+        TerminalLine *ni = realloc(out->items, (size_t)new_cap * sizeof(TerminalLine));
+        if (!ni)
+            return NULL;
+        out->items = ni;
+        out->cap = new_cap;
+    }
+    TerminalLine *line = &out->items[out->count];
+    if (!init_line(line, cols, TERM_COLOR_DEFAULT))
+        return NULL;
+    out->count++;
+    return line;
+}
+
+static bool line_is_empty(const TerminalLine *line, int cols)
+{
+    for (int c = 0; c < cols; c++) {
+        if (line->cells[c].codepoint != 0)
+            return false;
+    }
+    return true;
+}
+
+static void map_cursor_idx(int target_abs, bool target_active, bool advance_wrap,
+                           int pos, int w, int step, int keep_len,
+                           int dst_row, int dst_col, int new_cols,
+                           int *out_row, int *out_col, bool *out_pending_wrap,
+                           bool *mapped)
+{
+    if (!target_active || *mapped)
+        return;
+    if (target_abs == pos || (w == 2 && target_abs == pos + 1)) {
+        if (advance_wrap && pos + step >= keep_len) {
+            if (dst_col + w < new_cols) {
+                *out_row = dst_row;
+                *out_col = dst_col + w;
+                if (out_pending_wrap) *out_pending_wrap = false;
+            } else {
+                *out_row = dst_row;
+                *out_col = new_cols - 1;
+                if (out_pending_wrap) *out_pending_wrap = true;
+            }
+        } else {
+            *out_row = dst_row;
+            *out_col = dst_col;
+            if (out_pending_wrap) *out_pending_wrap = false;
+        }
+        *mapped = true;
+    }
+}
+
+bool screen_resize_reflow(ScreenBuffer *sb, int new_cols, int new_rows)
+{
+    if (!sb || new_cols < 1 || new_rows < 1 ||
+        new_cols > TERM_MAX_COLS || new_rows > TERM_MAX_ROWS)
+        return false;
+
+    int old_cols = sb->cols;
+    int old_rows = sb->rows;
+    if (new_cols == old_cols && new_rows == old_rows)
+        return true;
+
+    int total_in = sb->sb_count + sb->rows;
+    int cur_abs_row = sb->sb_count + sb->cursor_row;
+    int cur_abs_col = sb->cursor_col;
+    bool cur_pending_wrap = sb->pending_wrap;
+
+    int saved_abs_row = sb->sb_count + sb->saved.row;
+    int saved_abs_col = sb->saved.col;
+    bool saved_pending_wrap = sb->saved.pending_wrap;
+
+    int csi_abs_row = sb->sb_count + sb->csi_saved.row;
+    int csi_abs_col = sb->csi_saved.col;
+    bool csi_pending_wrap = sb->csi_saved.pending_wrap;
+
+    ReflowOut out = {0};
+    TerminalCell *flat = NULL;
+    int flat_cap = 0;
+
+    int cur_out_row = 0, cur_out_col = 0;
+    bool cur_out_pw = false, cur_mapped = false;
+    int saved_out_row = 0, saved_out_col = 0;
+    bool saved_out_pw = false, saved_mapped = false;
+    int csi_out_row = 0, csi_out_col = 0;
+    bool csi_out_pw = false, csi_mapped = false;
+
+    int r = 0;
+    while (r < total_in) {
+        int start_r = r;
+        int end_r = r;
+        while (end_r + 1 < total_in) {
+            const TerminalLine *l = screen_get_abs_line(sb, end_r);
+            if (!l || !l->wrapped)
+                break;
+            end_r++;
+        }
+        r = end_r + 1;
+
+        int max_cells = (end_r - start_r + 1) * old_cols;
+        if (max_cells > flat_cap) {
+            int ncap = flat_cap ? flat_cap : 128;
+            while (ncap < max_cells) {
+                if (ncap > INT_MAX / 2) {
+                    free(flat);
+                    reflow_out_free(&out);
+                    return false;
+                }
+                ncap *= 2;
+            }
+            TerminalCell *nf = realloc(flat, (size_t)ncap * sizeof(TerminalCell));
+            if (!nf) {
+                free(flat);
+                reflow_out_free(&out);
+                return false;
+            }
+            flat = nf;
+            flat_cap = ncap;
+        }
+
+        bool cur_in_line = (cur_abs_row >= start_r && cur_abs_row <= end_r);
+        bool saved_in_line = (saved_abs_row >= start_r && saved_abs_row <= end_r);
+        bool csi_in_line = (csi_abs_row >= start_r && csi_abs_row <= end_r);
+
+        int cur_flat = -1;
+        int saved_flat = -1;
+        int csi_flat = -1;
+
+        /* Flatten logical line into `flat`, skipping wide-char wrap padding cells. */
+        int flat_len = 0;
+        for (int pr = start_r; pr <= end_r; pr++) {
+            const TerminalLine *src = screen_get_abs_line(sb, pr);
+            const TerminalLine *next = (pr < end_r) ? screen_get_abs_line(sb, pr + 1) : NULL;
+            if (!src)
+                continue;
+
+            bool skip_last_pad = false;
+            if (next && old_cols >= 2 &&
+                src->cells[old_cols - 1].codepoint == 0 &&
+                src->cells[old_cols - 1].width == 1 &&
+                next->cells[0].width == 2) {
+                bool cur_on_pad = cur_in_line && pr == cur_abs_row && cur_abs_col == old_cols - 1;
+                bool saved_on_pad = saved_in_line && pr == saved_abs_row && saved_abs_col == old_cols - 1;
+                bool csi_on_pad = csi_in_line && pr == csi_abs_row && csi_abs_col == old_cols - 1;
+                if (!cur_on_pad && !saved_on_pad && !csi_on_pad)
+                    skip_last_pad = true;
+            }
+
+            int copy_cols = skip_last_pad ? (old_cols - 1) : old_cols;
+            for (int c = 0; c < copy_cols; c++) {
+                if (cur_in_line && pr == cur_abs_row && c == cur_abs_col)
+                    cur_flat = flat_len;
+                if (saved_in_line && pr == saved_abs_row && c == saved_abs_col)
+                    saved_flat = flat_len;
+                if (csi_in_line && pr == csi_abs_row && c == csi_abs_col)
+                    csi_flat = flat_len;
+                flat[flat_len++] = src->cells[c];
+            }
+        }
+
+        /* Snap cursors off wide-char continuation cells onto base cell. */
+        if (cur_flat > 0 && cur_flat < flat_len && flat[cur_flat].width == 0 &&
+            flat[cur_flat - 1].width == 2) {
+            cur_flat--;
+        }
+        if (saved_flat > 0 && saved_flat < flat_len && flat[saved_flat].width == 0 &&
+            flat[saved_flat - 1].width == 2) {
+            saved_flat--;
+        }
+        if (csi_flat > 0 && csi_flat < flat_len && flat[csi_flat].width == 0 &&
+            flat[csi_flat - 1].width == 2) {
+            csi_flat--;
+        }
+
+        /* Find last non-empty cell (preserving wide continuation pair). */
+        int last_non_empty = -1;
+        for (int i = flat_len - 1; i >= 0; i--) {
+            if (flat[i].codepoint != 0) {
+                last_non_empty = i;
+                break;
+            }
+        }
+        int content_end = 0;
+        if (last_non_empty >= 0) {
+            content_end = last_non_empty + 1;
+            if (flat[last_non_empty].width == 2 &&
+                content_end < flat_len && flat[content_end].width == 0) {
+                content_end++;
+            }
+        }
+
+        /* Preserve trailing cells up to last non-empty cell or cursor position. */
+        int keep_len = content_end;
+        if (cur_in_line && cur_flat >= 0) {
+            int need = cur_flat + 1;
+            if (flat[cur_flat].width == 2 && need < flat_len && flat[need].width == 0)
+                need++;
+            if (need > keep_len)
+                keep_len = need;
+        }
+        if (keep_len > flat_len)
+            keep_len = flat_len;
+
+        /* Re-wrap flat[0 .. keep_len - 1] into output lines of width `new_cols`. */
+        int dst_row_idx = out.count;
+        TerminalLine *dst = reflow_out_push(&out, new_cols);
+        if (!dst) {
+            free(flat);
+            reflow_out_free(&out);
+            return false;
+        }
+
+        if (keep_len == 0) {
+            if (cur_in_line && !cur_mapped) {
+                cur_out_row = dst_row_idx;
+                cur_out_col = 0;
+                cur_out_pw = false;
+                cur_mapped = true;
+            }
+            if (saved_in_line && !saved_mapped) {
+                saved_out_row = dst_row_idx;
+                saved_out_col = 0;
+                saved_out_pw = false;
+                saved_mapped = true;
+            }
+            if (csi_in_line && !csi_mapped) {
+                csi_out_row = dst_row_idx;
+                csi_out_col = 0;
+                csi_out_pw = false;
+                csi_mapped = true;
+            }
+            continue;
+        }
+
+        int dst_col = 0;
+        int pos = 0;
+        while (pos < keep_len) {
+            TerminalCell cell = flat[pos];
+            if (cell.width == 0) {
+                /* Orphaned continuation cell; skip safely. */
+                pos++;
+                continue;
+            }
+
+            int w = (cell.width == 2) ? 2 : 1;
+            bool has_cont = (w == 2 && pos + 1 < flat_len && flat[pos + 1].width == 0);
+            int step = has_cont ? 2 : 1;
+
+            if (w == 2 && new_cols < 2) {
+                /* Wide character cannot fit on a 1-column screen. */
+                map_cursor_idx(cur_flat, cur_in_line, cur_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &cur_out_row, &cur_out_col,
+                               &cur_out_pw, &cur_mapped);
+                map_cursor_idx(saved_flat, saved_in_line, saved_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &saved_out_row, &saved_out_col,
+                               &saved_out_pw, &saved_mapped);
+                map_cursor_idx(csi_flat, csi_in_line, csi_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &csi_out_row, &csi_out_col,
+                               &csi_out_pw, &csi_mapped);
+                dst->cells[0] = make_empty_cell(cell.background);
+                dst_col = 1;
+                pos += step;
+            } else {
+                if (dst_col + w > new_cols) {
+                    dst->wrapped = true;
+                    dst_row_idx = out.count;
+                    dst = reflow_out_push(&out, new_cols);
+                    if (!dst) {
+                        free(flat);
+                        reflow_out_free(&out);
+                        return false;
+                    }
+                    dst_col = 0;
+                }
+
+                map_cursor_idx(cur_flat, cur_in_line, cur_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &cur_out_row, &cur_out_col,
+                               &cur_out_pw, &cur_mapped);
+                map_cursor_idx(saved_flat, saved_in_line, saved_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &saved_out_row, &saved_out_col,
+                               &saved_out_pw, &saved_mapped);
+                map_cursor_idx(csi_flat, csi_in_line, csi_pending_wrap,
+                               pos, w, step, keep_len, dst_row_idx, dst_col,
+                               new_cols, &csi_out_row, &csi_out_col,
+                               &csi_out_pw, &csi_mapped);
+
+                dst->cells[dst_col] = cell;
+                dst->cells[dst_col].width = (uint8_t)w;
+                if (w == 2) {
+                    if (has_cont) {
+                        dst->cells[dst_col + 1] = flat[pos + 1];
+                    } else {
+                        TerminalCell cont = make_empty_cell(cell.background);
+                        cont.foreground = cell.foreground;
+                        cont.attributes = cell.attributes;
+                        cont.width = 0;
+                        dst->cells[dst_col + 1] = cont;
+                    }
+                }
+                dst_col += w;
+                pos += step;
+            }
+
+            if (pos < keep_len && dst_col == new_cols) {
+                dst->wrapped = true;
+                dst_row_idx = out.count;
+                dst = reflow_out_push(&out, new_cols);
+                if (!dst) {
+                    free(flat);
+                    reflow_out_free(&out);
+                    return false;
+                }
+                dst_col = 0;
+            }
+        }
+
+        /* Handle saved/csi cursors if they were beyond keep_len on this logical line. */
+        if (saved_in_line && !saved_mapped) {
+            saved_out_row = dst_row_idx;
+            saved_out_col = (dst_col < new_cols) ? dst_col : (new_cols - 1);
+            saved_out_pw = false;
+            saved_mapped = true;
+        }
+        if (csi_in_line && !csi_mapped) {
+            csi_out_row = dst_row_idx;
+            csi_out_col = (dst_col < new_cols) ? dst_col : (new_cols - 1);
+            csi_out_pw = false;
+            csi_mapped = true;
+        }
+        if (cur_in_line && !cur_mapped) {
+            cur_out_row = dst_row_idx;
+            cur_out_col = (dst_col < new_cols) ? dst_col : (new_cols - 1);
+            cur_out_pw = false;
+            cur_mapped = true;
+        }
+    }
+
+    free(flat);
+
+    if (out.count == 0) {
+        if (!reflow_out_push(&out, new_cols)) {
+            reflow_out_free(&out);
+            return false;
+        }
+    }
+
+    /* Trim trailing empty rows after cursor & last non-empty row when exceeding new_rows. */
+    int last_keep_row = cur_out_row;
+    for (int i = out.count - 1; i > last_keep_row; i--) {
+        if (out.items[i].wrapped || !line_is_empty(&out.items[i], new_cols)) {
+            last_keep_row = i;
+            break;
+        }
+    }
+    int trimmed_count = out.count;
+    while (trimmed_count > new_rows && trimmed_count - 1 > last_keep_row)
+        trimmed_count--;
+
+    /* Partition output into scrollback + live rows. */
+    int live_start = (trimmed_count > new_rows) ? (trimmed_count - new_rows) : 0;
+    if (cur_out_row < live_start)
+        live_start = cur_out_row;
+
+    int new_sb_count = live_start;
+    int sb_drop = 0;
+    if (new_sb_count > sb->sb_cap) {
+        sb_drop = new_sb_count - sb->sb_cap;
+        new_sb_count = sb->sb_cap;
+    }
+
+    int live_copy = trimmed_count - live_start;
+    if (live_copy > new_rows)
+        live_copy = new_rows;
+
+    /* Allocate new live lines array and new scrollback array before mutating sb. */
+    TerminalLine *new_lines = calloc((size_t)new_rows, sizeof(TerminalLine));
+    if (!new_lines) {
+        reflow_out_free(&out);
+        return false;
+    }
+
+    TerminalLine *new_sb_lines = NULL;
+    if (sb->sb_cap > 0) {
+        new_sb_lines = calloc((size_t)sb->sb_cap, sizeof(TerminalLine));
+        if (!new_sb_lines) {
+            free(new_lines);
+            reflow_out_free(&out);
+            return false;
+        }
+    }
+
+    /* Allocate any blank padding lines needed at bottom of live screen. */
+    for (int i = live_copy; i < new_rows; i++) {
+        if (!init_line(&new_lines[i], new_cols, TERM_COLOR_DEFAULT)) {
+            for (int j = live_copy; j < i; j++)
+                free(new_lines[j].cells);
+            free(new_lines);
+            free(new_sb_lines);
+            reflow_out_free(&out);
+            return false;
+        }
+    }
+
+    /* Ownership transfer: move kept output lines into new_sb_lines and new_lines. */
+    for (int i = 0; i < sb_drop; i++)
+        free(out.items[i].cells);
+    for (int i = 0; i < new_sb_count; i++) {
+        new_sb_lines[i] = out.items[sb_drop + i];
+        new_sb_lines[i].dirty = true;
+    }
+    for (int i = 0; i < live_copy; i++) {
+        new_lines[i] = out.items[live_start + i];
+        new_lines[i].dirty = true;
+    }
+    for (int i = live_start + live_copy; i < out.count; i++)
+        free(out.items[i].cells);
+    free(out.items);
+
+    /* Free old screen buffers. */
+    for (int i = 0; i < sb->rows; i++)
+        free(sb->lines[i].cells);
+    free(sb->lines);
+    if (sb->sb_lines) {
+        for (int i = 0; i < sb->sb_cap; i++)
+            free(sb->sb_lines[i].cells);
+        free(sb->sb_lines);
+    }
+
+    sb->lines = new_lines;
+    sb->sb_lines = new_sb_lines;
+    sb->sb_head = 0;
+    sb->sb_count = new_sb_count;
+    sb->cols = new_cols;
+    sb->rows = new_rows;
+    sb->scroll_top = 0;
+    sb->scroll_bottom = new_rows - 1;
+
+    sb->cursor_row = cur_out_row - live_start;
+    sb->cursor_col = cur_out_col;
+    if (sb->cursor_row < 0) sb->cursor_row = 0;
+    if (sb->cursor_row >= new_rows) sb->cursor_row = new_rows - 1;
+    if (sb->cursor_col < 0) sb->cursor_col = 0;
+    if (sb->cursor_col >= new_cols) sb->cursor_col = new_cols - 1;
+    sb->pending_wrap = cur_out_pw;
+    sb->has_base_cell = false;
+
+    sb->saved.row = saved_out_row - live_start;
+    sb->saved.col = saved_out_col;
+    if (sb->saved.row < 0) sb->saved.row = 0;
+    if (sb->saved.row >= new_rows) sb->saved.row = new_rows - 1;
+    if (sb->saved.col < 0) sb->saved.col = 0;
+    if (sb->saved.col >= new_cols) sb->saved.col = new_cols - 1;
+    sb->saved.pending_wrap = saved_out_pw;
+
+    sb->csi_saved.row = csi_out_row - live_start;
+    sb->csi_saved.col = csi_out_col;
+    if (sb->csi_saved.row < 0) sb->csi_saved.row = 0;
+    if (sb->csi_saved.row >= new_rows) sb->csi_saved.row = new_rows - 1;
+    if (sb->csi_saved.col < 0) sb->csi_saved.col = 0;
+    if (sb->csi_saved.col >= new_cols) sb->csi_saved.col = new_cols - 1;
+    sb->csi_saved.pending_wrap = csi_out_pw;
+
+    screen_mark_all_dirty(sb);
+    return true;
+}
+
 void screen_clear_dirty(ScreenBuffer *sb)
 {
     if (!sb)

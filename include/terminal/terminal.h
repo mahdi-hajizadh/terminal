@@ -27,9 +27,33 @@ extern "C" {
 #define TERM_COLOR_B(c)          ((uint8_t)((uint32_t)(c) & 0xFFu))
 
 /* Cell attribute flags (TerminalCell.attributes) */
-#define TERM_ATTR_BOLD      (1u << 0)
-#define TERM_ATTR_UNDERLINE (1u << 1)
-#define TERM_ATTR_INVERSE   (1u << 2)
+#define TERM_ATTR_BOLD          (1u << 0)
+#define TERM_ATTR_UNDERLINE     (1u << 1)
+#define TERM_ATTR_INVERSE       (1u << 2)
+#define TERM_ATTR_DIM           (1u << 3)
+#define TERM_ATTR_ITALIC        (1u << 4)
+#define TERM_ATTR_STRIKETHROUGH (1u << 5)
+#define TERM_ATTR_BLINK         (1u << 6)
+#define TERM_ATTR_HIDDEN        (1u << 7)
+
+/* Cursor style (DECSCUSR: CSI Ps SP q) */
+typedef enum {
+    TERM_CURSOR_BLOCK_BLINK     = 1, /* Ps = 0 or 1 */
+    TERM_CURSOR_BLOCK           = 2, /* Ps = 2 */
+    TERM_CURSOR_UNDERLINE_BLINK = 3, /* Ps = 3 */
+    TERM_CURSOR_UNDERLINE       = 4, /* Ps = 4 */
+    TERM_CURSOR_BAR_BLINK       = 5, /* Ps = 5 */
+    TERM_CURSOR_BAR             = 6  /* Ps = 6 */
+} TermCursorStyle;
+
+/* Mouse tracking mode (DECSET ?9 / ?1000 / ?1002 / ?1003) */
+typedef enum {
+    TERM_MOUSE_NONE   = 0,
+    TERM_MOUSE_X10    = 1, /* ?9 */
+    TERM_MOUSE_NORMAL = 2, /* ?1000 */
+    TERM_MOUSE_BUTTON = 3, /* ?1002 */
+    TERM_MOUSE_ANY    = 4  /* ?1003 */
+} TermMouseMode;
 
 #define TERM_DEFAULT_SCROLLBACK 10000
 #define TERM_MAX_TITLE_BYTES    512
@@ -62,6 +86,11 @@ typedef struct {
     bool bracketed_paste;  /* ?2004 */
     bool alt_screen;       /* ?1049 active */
     bool pending_wrap;     /* deferred auto-wrap at right margin */
+    TermCursorStyle cursor_style; /* DECSCUSR cursor shape/blink */
+    TermMouseMode mouse_mode;     /* ?9 / ?1000 / ?1002 / ?1003 */
+    bool mouse_sgr;        /* ?1006 SGR extended mouse encoding */
+    bool focus_events;     /* ?1004 focus in/out reporting */
+    bool sync_output;      /* ?2026 synchronized output (BSU/ESU) */
     uint64_t generation;   /* incremented whenever visible state changes */
     const TerminalLine *lines; /* array of `rows` live lines */
 } TerminalScreen;
@@ -100,6 +129,11 @@ bool terminal_cursor_visible(const Terminal *t);
 bool terminal_app_cursor_keys(const Terminal *t);
 bool terminal_bracketed_paste(const Terminal *t);
 bool terminal_alt_screen(const Terminal *t);
+bool terminal_sync_output(const Terminal *t);
+TermMouseMode terminal_mouse_mode(const Terminal *t);
+bool terminal_mouse_sgr(const Terminal *t);
+bool terminal_focus_events(const Terminal *t);
+TermCursorStyle terminal_cursor_style(const Terminal *t);
 
 /* Scrollback access:
  *   terminal_scrollback_count() returns 0 while the alternate screen is active.
