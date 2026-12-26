@@ -1076,8 +1076,8 @@ static void draw_pane(TermRenderState *rs,
                                 draw_h *= s;
                             }
                             bool is_pua = font_is_nerd_pua(cell->codepoint);
-                            float gx = (w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
-                            float gy = y + (cell_h - draw_h) * 0.5f;
+                            float gx = floorf((w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f));
+                            float gy = floorf(y + (cell_h - draw_h) * 0.5f);
                             push_glyph_quad(rs, &vcount, &icount, g, (SDL_FRect){ gx, gy, draw_w, draw_h }, fg);
                         }
                     }
@@ -1126,8 +1126,8 @@ static void draw_pane(TermRenderState *rs,
                             draw_h *= s;
                         }
                         bool is_pua = font_is_nerd_pua(cell->codepoint);
-                        float gx = (w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f);
-                        float gy = y + (cell_h - draw_h) * 0.5f;
+                        float gx = floorf((w == 1 && !is_pua && (float)g->tex_w <= box_w) ? x : (x + (box_w - draw_w) * 0.5f));
+                        float gy = floorf(y + (cell_h - draw_h) * 0.5f);
                         push_glyph_quad(rs, &vcount, &icount, g, (SDL_FRect){ gx, gy, draw_w, draw_h }, fg);
                     }
                 }
@@ -1214,10 +1214,10 @@ static void draw_pane(TermRenderState *rs,
                                     draw_w *= s;
                                     draw_h *= s;
                                 }
-                                float gx = run->is_rtl ? (rx + box_w - draw_w)
-                                                       : (rx + (box_w - draw_w) * 0.5f);
-                                if (!run->is_rtl && gx < rx) gx = rx;
-                                float gy = y + (cell_h - draw_h) * 0.5f;
+                                float gx = floorf(run->is_rtl ? (rx + box_w - draw_w)
+                                                              : (rx + (box_w - draw_w) * 0.5f));
+                                if (!run->is_rtl && gx < rx) gx = floorf(rx);
+                                float gy = floorf(y + (cell_h - draw_h) * 0.5f);
                                 SDL_FRect dst = { gx, gy, draw_w, draw_h };
                                 SDL_SetTextureColorMod(re->texture, fg.r, fg.g, fg.b);
                                 SDL_RenderTexture(r, re->texture, NULL, &dst);

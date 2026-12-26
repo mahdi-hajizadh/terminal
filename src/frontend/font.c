@@ -188,6 +188,7 @@ static bool ensure_atlas(TermFont *font)
         return false;
     }
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    (void)SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
     font->atlas = tex;
     font->atlas_w = TERM_ATLAS_SIZE;
     font->atlas_h = TERM_ATLAS_SIZE;
@@ -596,15 +597,32 @@ static void compute_metrics(TermFont *font)
     font->ascent = TTF_GetFontAscent(font->regular);
 }
 
+static int compute_px_pt(float base_pt, float display_scale)
+{
+    if (display_scale <= 0.0f) {
+        display_scale = 1.0f;
+    }
+    /* SDL3_ttf sizes fonts at 72 DPI; Linux desktop terminals render at 96 DPI. */
+    float scaled = base_pt * (96.0f / 72.0f) * display_scale;
+    if (scaled < 8.0f) scaled = 8.0f;
+    if (scaled > 128.0f) scaled = 128.0f;
+    return (int)lroundf(scaled);
+}
+
+static void configure_face_rendering(TTF_Font *face)
+{
+    if (!face) {
+        return;
+    }
+    TTF_SetFontHinting(face, TTF_HINTING_LIGHT_SUBPIXEL);
+}
+
 static bool open_fonts_at_scale(TermFont *font, float display_scale)
 {
     if (display_scale <= 0.0f) {
         display_scale = 1.0f;
     }
-    float scaled = font->base_pt_size * display_scale;
-    if (scaled < 6.0f) scaled = 6.0f;
-    if (scaled > 96.0f) scaled = 96.0f;
-    int px_pt = (int)lroundf(scaled);
+    int px_pt = compute_px_pt(font->base_pt_size, display_scale);
 
     close_fonts(font);
 
@@ -614,6 +632,7 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
                 font->primary_path, SDL_GetError());
         return false;
     }
+    configure_face_rendering(font->regular);
 
     if (file_readable(font->bold_path)) {
         font->bold = TTF_OpenFont(font->bold_path, (float)px_pt);
@@ -626,6 +645,7 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
             font->bold_is_synthetic = true;
         }
     }
+    configure_face_rendering(font->bold);
 
     if (file_readable(font->italic_path)) {
         font->italic = TTF_OpenFont(font->italic_path, (float)px_pt);
@@ -638,6 +658,7 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
             font->italic_is_synthetic = true;
         }
     }
+    configure_face_rendering(font->italic);
 
     if (file_readable(font->bold_italic_path)) {
         font->bold_italic = TTF_OpenFont(font->bold_italic_path, (float)px_pt);
@@ -650,6 +671,7 @@ static bool open_fonts_at_scale(TermFont *font, float display_scale)
             font->bold_italic_is_synthetic = true;
         }
     }
+    configure_face_rendering(font->bold_italic);
 
     attach_fallbacks(font->regular, font->fallbacks_reg, &font->fallback_count_reg,
                      sizeof(font->fallbacks_reg) / sizeof(font->fallbacks_reg[0]),
@@ -708,7 +730,49 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
         snprintf(font->configured_path, sizeof(font->configured_path), "%s", font_path_override);
         if (file_readable(font_path_override)) {
             snprintf(font->primary_path, sizeof(font->primary_path), "%s", font_path_override);
-            for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
+            /* Prefer user-installed high-craft coding Nerd Fonts (JetBrainsMono, etc.) */
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        static const FontCandidate kUserRelCandidates[] = {
+            { ".local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-Bold.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-Italic.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf" },
+            { ".local/share/fonts/JetBrainsMono-Regular.ttf",
+              ".local/share/fonts/JetBrainsMono-Bold.ttf",
+              ".local/share/fonts/JetBrainsMono-Italic.ttf",
+              ".local/share/fonts/JetBrainsMono-BoldItalic.ttf" },
+            { ".local/share/fonts/FiraCodeNerdFontMono-Regular.ttf",
+              ".local/share/fonts/FiraCodeNerdFontMono-Bold.ttf",
+              NULL, NULL },
+        };
+        char p_reg[1024], p_bld[1024], p_itl[1024], p_bit[1024];
+        for (size_t i = 0; i < sizeof(kUserRelCandidates) / sizeof(kUserRelCandidates[0]); i++) {
+            const FontCandidate *c = &kUserRelCandidates[i];
+            int n = snprintf(p_reg, sizeof(p_reg), "%s/%s", home, c->regular);
+            if (n > 0 && (size_t)n < sizeof(p_reg) && file_readable(p_reg)) {
+                snprintf(font->primary_path, sizeof(font->primary_path), "%s", p_reg);
+                if (c->bold) {
+                    int nb = snprintf(p_bld, sizeof(p_bld), "%s/%s", home, c->bold);
+                    if (nb > 0 && (size_t)nb < sizeof(p_bld) && file_readable(p_bld))
+                        snprintf(font->bold_path, sizeof(font->bold_path), "%s", p_bld);
+                }
+                if (c->italic) {
+                    int ni = snprintf(p_itl, sizeof(p_itl), "%s/%s", home, c->italic);
+                    if (ni > 0 && (size_t)ni < sizeof(p_itl) && file_readable(p_itl))
+                        snprintf(font->italic_path, sizeof(font->italic_path), "%s", p_itl);
+                }
+                if (c->bold_italic) {
+                    int nbi = snprintf(p_bit, sizeof(p_bit), "%s/%s", home, c->bold_italic);
+                    if (nbi > 0 && (size_t)nbi < sizeof(p_bit) && file_readable(p_bit))
+                        snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", p_bit);
+                }
+                return;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
                 const FontCandidate *cand = &kPrimaryCandidates[i];
                 if (strcmp(font_path_override, cand->regular) == 0) {
                     if (file_readable(cand->bold)) snprintf(font->bold_path, sizeof(font->bold_path), "%s", cand->bold);
@@ -721,6 +785,48 @@ static void resolve_font_paths(TermFont *font, const char *font_path_override)
         }
         fprintf(stderr, "terminal: configured font_path '%s' unreadable, falling back to auto-discovery\n",
                 font_path_override);
+    }
+
+    /* Prefer user-installed high-craft coding Nerd Fonts (JetBrainsMono, etc.) */
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        static const FontCandidate kUserRelCandidates[] = {
+            { ".local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-Bold.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-Italic.ttf",
+              ".local/share/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf" },
+            { ".local/share/fonts/JetBrainsMono-Regular.ttf",
+              ".local/share/fonts/JetBrainsMono-Bold.ttf",
+              ".local/share/fonts/JetBrainsMono-Italic.ttf",
+              ".local/share/fonts/JetBrainsMono-BoldItalic.ttf" },
+            { ".local/share/fonts/FiraCodeNerdFontMono-Regular.ttf",
+              ".local/share/fonts/FiraCodeNerdFontMono-Bold.ttf",
+              NULL, NULL },
+        };
+        char p_reg[1024], p_bld[1024], p_itl[1024], p_bit[1024];
+        for (size_t i = 0; i < sizeof(kUserRelCandidates) / sizeof(kUserRelCandidates[0]); i++) {
+            const FontCandidate *c = &kUserRelCandidates[i];
+            int n = snprintf(p_reg, sizeof(p_reg), "%s/%s", home, c->regular);
+            if (n > 0 && (size_t)n < sizeof(p_reg) && file_readable(p_reg)) {
+                snprintf(font->primary_path, sizeof(font->primary_path), "%s", p_reg);
+                if (c->bold) {
+                    int nb = snprintf(p_bld, sizeof(p_bld), "%s/%s", home, c->bold);
+                    if (nb > 0 && (size_t)nb < sizeof(p_bld) && file_readable(p_bld))
+                        snprintf(font->bold_path, sizeof(font->bold_path), "%s", p_bld);
+                }
+                if (c->italic) {
+                    int ni = snprintf(p_itl, sizeof(p_itl), "%s/%s", home, c->italic);
+                    if (ni > 0 && (size_t)ni < sizeof(p_itl) && file_readable(p_itl))
+                        snprintf(font->italic_path, sizeof(font->italic_path), "%s", p_itl);
+                }
+                if (c->bold_italic) {
+                    int nbi = snprintf(p_bit, sizeof(p_bit), "%s/%s", home, c->bold_italic);
+                    if (nbi > 0 && (size_t)nbi < sizeof(p_bit) && file_readable(p_bit))
+                        snprintf(font->bold_italic_path, sizeof(font->bold_italic_path), "%s", p_bit);
+                }
+                return;
+            }
+        }
     }
 
     for (size_t i = 0; i < sizeof(kPrimaryCandidates) / sizeof(kPrimaryCandidates[0]); i++) {
@@ -765,9 +871,7 @@ bool font_set_scale(TermFont *font, float display_scale)
     if (display_scale <= 0.0f) {
         display_scale = 1.0f;
     }
-    int new_px = (int)lroundf(font->base_pt_size * display_scale);
-    if (new_px < 6) new_px = 6;
-    if (new_px > 96) new_px = 96;
+    int new_px = compute_px_pt(font->base_pt_size, display_scale);
     if (new_px == font->pixel_pt_size && fabsf(display_scale - font->display_scale) < 0.01f) {
         return false;
     }

@@ -87,7 +87,12 @@ void window_update_metrics(TermWindow *win)
         win->px_h = win->log_h;
     }
 
-    float scale = SDL_GetWindowDisplayScale(win->window);
+    /* Prefer backing pixel density (exact 1:1 physical pixels on Wayland
+     * fractional scaling), falling back to display scale. */
+    float scale = SDL_GetWindowPixelDensity(win->window);
+    if (scale <= 0.0f) {
+        scale = SDL_GetWindowDisplayScale(win->window);
+    }
     if (scale <= 0.0f) {
         scale = (win->log_w > 0) ? ((float)win->px_w / (float)win->log_w) : 1.0f;
     }
